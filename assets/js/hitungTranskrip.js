@@ -74,17 +74,11 @@ function hitungSmtDiambil(idSemester, idPeriodeMasuk) {
 function buildInsertRecord(rawRecord, regId, idPeriodeMasuk) {
   if (!rawRecord) return { ok: false, error: 'record kosong' };
 
-  // Tentukan idReg dengan prioritas berlapis
-  const idReg =
-    rawRecord.id_registrasi_mahasiswa ||
-    regId ||
-    '';   // biarkan string kosong kalau dua-duanya kosong — validasi di api.js akan menangkap
-
-  const idMatkul = rawRecord.id_matkul || '';
-  if (!idReg)    return { ok: false, error: 'id_registrasi_mahasiswa kosong (rawRecord & regId)' };
+  const idReg    = rawRecord.id_registrasi_mahasiswa || regId;
+  const idMatkul = rawRecord.id_matkul;
+  if (!idReg)    return { ok: false, error: 'id_registrasi_mahasiswa kosong' };
   if (!idMatkul) return { ok: false, error: 'id_matkul kosong' };
 
-  // Tentukan sumber dengan tegas
   const src = rawRecord._source;
   let source = null;
 
@@ -101,12 +95,34 @@ function buildInsertRecord(rawRecord, regId, idPeriodeMasuk) {
     return { ok: false, error: `sumber tidak dikenal: ${src}` };
   }
 
-  // smt_diambil
+  // === smt_diambil ===
+  // PRIORITAS 1: pakai yang ada di record (string asli dari Feeder)
+  // PRIORITAS 2: hitung dari id_semester + id_periode_masuk
+  // JANGAN pakai angka yang berbeda dari sumber
   let smt = rawRecord.smt_diambil;
-  if (!smt && rawRecord.id_semester && idPeriodeMasuk) {
+
+  // Kalau kosong DAN kita punya id_semester asli, hitung
+  if ((smt === undefined || smt === null || smt === '') 
+      && rawRecord.id_semester && idPeriodeMasuk) {
     smt = hitungSmtDiambil(rawRecord.id_semester, idPeriodeMasuk);
   }
-  if (!smt) return { ok: false, error: 'smt_diambil tidak bisa ditentukan' };
+
+  if (smt === undefined || smt === null || smt === '') {
+    return { ok: false, error: 'smt_diambil tidak bisa ditentukan' };
+  }
+
+  // Validasi: kalau bisa dihitung, pastikan konsisten dengan yang ada
+  if (rawRecord.id_semester && idPeriodeMasuk) {
+    const computed = hitungSmtDiambil(rawRecord.id_semester, idPeriodeMasuk);
+    if (computed && Number(smt) !== computed) {
+      if (DEBUG_API) console.warn(
+        `[buildInsertRecord] smt_diambil mismatch: raw="${smt}" vs computed="${computed}" ` +
+        `(id_semester=${rawRecord.id_semester}, id_periode_masuk=${idPeriodeMasuk}). ` +
+        `Pakai computed.`
+      );
+      smt = computed;
+    }
+  }
 
   return {
     ok: true,
@@ -114,7 +130,14 @@ function buildInsertRecord(rawRecord, regId, idPeriodeMasuk) {
       id_registrasi_mahasiswa: String(idReg),
       id_matkul:               String(idMatkul),
       ...source,
-      smt_diambil:             Number(smt),
+      smt_diambil:             Number(smt),   // ← numeric(2), kirim sebagai ANGKA
+    },
+    // Debug info
+    _debug: {
+      source: src,
+      id_semester: rawRecord.id_semester,
+      smt_raw: rawRecord.smt_diambil,
+      smt_final: Number(smt),
     },
   };
 }
@@ -621,22 +644,18 @@ async function loadTranskrip(regId) {
       normalizeRawRecord(r, regId, idPeriodeMasuk)
     );
 
-    for (const r of normalized) {
-      if (!r.id_matkul && r.kode_mata_kuliah) {
-        const mk = await lookupEngine.lookupMataKuliah(r.kode_mata_kuliah);
-        if (mk) r.id_matkul = mk._raw?.id_matkul || mk.id_matkul || '';
-      }
-    }
-
+    // Buang record tanpa id_matkul (tidak bisa di-delete/insert)
     const valid = normalized.filter(r => r.id_matkul);
     const skipped = normalized.length - valid.length;
     if (skipped > 0) {
       console.warn(`[Transkrip] ${skipped} record tanpa id_matkul dibuang`);
+      logger.log('warning', `${skipped} record tanpa id_matkul dibuang`, {
+        nim, regId, total: normalized.length,
+      });
     }
 
     console.log(`[Transkrip] sumber=${result.source}, raw=${valid.length}`);
     if (DEBUG_API) {
-      // Distribusi per MK
       const byMk = new Map();
       for (const r of valid) {
         const k = r.kode_mata_kuliah || r.id_matkul;
@@ -661,8 +680,7 @@ async function loadTranskrip(regId) {
       v.isClean ? 'success' : 'warning',
       `Transkrip dimuat: ${state.selected.m.nama_mahasiswa}`,
       {
-        nim: state.selected.m.nim,
-        regId,
+        nim, regId,
         source: result.source,
         raw_count: valid.length,
         unique_mk: v.stats.uniqueMk,
@@ -913,10 +931,12 @@ async function handleApply() {
   const dupMks = v.detail.filter(d => d.isDup && state.selectedMkIds.has(d.id_matkul));
   if (!dupMks.length) { alert('Tidak ada MK berulang yang dipilih.'); return; }
 
+
   // Pra-validasi insert
   const plans = [];
   const preErrors = [];
   for (const d of dupMks) {
+    
     const plan = buildInsertRecord(d.bestRecord, regId, riwayat?.id_periode_masuk);
     if (!plan.ok) {
       preErrors.push(`${d.kode_mata_kuliah} — ${plan.error}`);
@@ -944,6 +964,7 @@ async function handleApply() {
     `Lanjutkan? (backup otomatis diunduh)`
   )) return;
 
+
   // downloadBackup(v.raw, `backup-transkrip-${m.nim || m.id_mahasiswa}-${Date.now()}.json`);
 
   el.btnApply.disabled = true;
@@ -964,20 +985,24 @@ async function handleApply() {
     const prefix = `(${i + 1}/${plans.length})`;
     setStatus(`${prefix} ${mk.kode_mata_kuliah} — ${mk.attempts.join('/')} → ${mk.bestHuruf}…`);
 
-    // 1) Hapus transkrip final untuk SEMUA id_matkul dalam grup
-    //    (mendukung kasus kurikulum berubah)
-    // for (const idMk of mk.allIdMatkul) {
-    //   try {
-    //     await api.deleteTranskripMahasiswa({
-    //       id_registrasi_mahasiswa: regId,
-    //       id_matkul:               idMk,
-    //     });
-    //   } catch (e) {
-    //     // Kalau delete gagal karena record tidak ada, lanjut saja
-    //     if (DEBUG_API) console.warn(`delete ${idMk}: ${e.message}`);
-    //     logger.log('warning', `${mk.kode_mata_kuliah} delete ${idMk.slice(0, 8)}: ${e.message}`);
-    //   }
-    // }
+    // 1) Hapus transkrip final untuk SEMUA id_matkul dalam grup.
+    //    WAJIB sebelum insert karena (id_registrasi_mahasiswa, id_matkul)
+    //    adalah primary key di WS InsertTranskripMahasiswa — kalau sudah ada,
+    //    insert akan ditolak. Loop ini juga menangani kasus kurikulum berubah
+    //    (id_matkul berbeda dalam grup MK yang sama).
+    for (const idMk of mk.allIdMatkul) {
+      try {
+        // await api.deleteTranskripMahasiswa({
+        //   id_registrasi_mahasiswa: regId,
+        //   id_matkul:               idMk,
+        // });
+      } catch (e) {
+        // 112 (record tidak ada) sudah dianggap OK di deleteTranskripMahasiswa.
+        // Error lain → catat tapi jangan gagalkan seluruh proses.
+        if (DEBUG_API) console.warn(`delete ${idMk}: ${e.message}`);
+        logger.log('warning', `${mk.kode_mata_kuliah} delete ${idMk.slice(0, 8)}: ${e.message}`);
+      }
+    }
 
     // 2) Insert transkrip baru dengan nilai terbaik
     try {

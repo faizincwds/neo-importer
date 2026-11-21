@@ -1431,17 +1431,30 @@ const METHOD_CONFIG = {
       }
 
       // 4. Mahasiswa by NIM
-      if (row.nim) {
+      if (row.nim || row.nama_mahasiswa) {
         const mhs = await lookupEngine.lookupRegistrasiMahasiswa(String(row.nim).trim());
+        const namaMhs = await lookupEngine.lookupMahasiswaByNama(String(row.nama_mahasiswa).trim());
+
         if (mhs) {
           row.__id_registrasi_mahasiswa = mhs.id_registrasi_mahasiswa;
+          row.nim = mhs.nim || row.nim;
           row.nama_mahasiswa = mhs.nama_mahasiswa || row.nama_mahasiswa;
-        } else {
-          row.__errors.nim = 'Mahasiswa tidak ditemukan';
+          
+        } else if (namaMhs) {
+          // 4. Jika NIM tidak ditemukan cari berdasarkan nama lengkap          
+            if (namaMhs) {
+              row.__id_registrasi_mahasiswa = namaMhs.id_registrasi_mahasiswa;
+              row.nim = namaMhs.nim || row.nim;
+            } else {
+              row.__errors.nama = 'Mahasiswa tidak ditemukan berdasarkan Nama';
+            }
+          
         }
       } else {
         row.__errors.nim = 'NIM harus diisi';
-      }
+        row.__errors.nama = 'Nama Mahasiswa harus diisi';
+      } 
+      
 
       const errs = Object.values(row.__errors).filter(m => m);
       row.status = errs.length > 0 ? errs.join('; ') : 'OK';

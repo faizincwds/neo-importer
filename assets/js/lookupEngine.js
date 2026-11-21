@@ -182,7 +182,7 @@ export class LookupEngine {
       }
       return null;
     });
-  }
+  } 
 
   async lookupPenugasanDosen(nuptk) {
     if (!nuptk) return null;

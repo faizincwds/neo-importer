@@ -34,8 +34,7 @@ export class NeoFeederAPI {
     const isWrite = /^(Insert|Update|Delete|Set)/.test(method);
 
     if (DEBUG_API) {
-      console.log(`[Debug API WARN] Request ${method}`, { payload });
-      console.log(`[Debug API] Request ${method}`, { ...params });
+      console.log(`[Debug API WARN] Request Payload ${method}`, { payload });
       console.log(`[API Request] ${method}`, { url, ...params});
     }
 
@@ -1832,116 +1831,166 @@ _invalidateTranskripAll() {
 
   
 
-async insertTranskripMahasiswa(record) {
-  const { _display, ...clean } = record || {};
+async callForm(method, params = {}) {
+  const baseUrl = localStorage.getItem(STORAGE_KEYS.API_URL) || 'http://localhost:3003';
+  const apiType = localStorage.getItem(STORAGE_KEYS.API_TYPE) || 'live2.php';
+  const url = `${baseUrl}/ws/${apiType}`;
 
-  // === VALIDASI KLIEN — tangkap bug sebelum kirim ke server ===
-  if (!clean.id_registrasi_mahasiswa) {
-    throw new Error(
-      `id_registrasi_mahasiswa kosong di payload. ` +
-      `Record: ${JSON.stringify(clean)}`
-    );
-  }
-  if (!clean.id_matkul) {
-    throw new Error(`id_matkul kosong di payload. Record: ${JSON.stringify(clean)}`);
-  }
-  if (clean.smt_diambil === undefined || clean.smt_diambil === null || clean.smt_diambil === '') {
-    throw new Error(`smt_diambil kosong. Record: ${JSON.stringify(clean)}`);
-  }
-  const hasSource = clean.id_kelas_kuliah || clean.id_nilai_transfer || clean.id_konversi_aktivitas;
-  if (!hasSource) {
-    throw new Error(`Butuh salah satu: id_kelas_kuliah / id_nilai_transfer / id_konversi_aktivitas. Record: ${JSON.stringify(clean)}`);
-  }
+  // Bangun form-urlencoded dengan format nested: record[k]=v
+  const form = new URLSearchParams();
+  form.append('act', method);
+  if (this.token) form.append('token', this.token);
 
-  // === Normalisasi ===
-  const normalized = {};
-  for (const k of Object.keys(clean)) {
-    const v = clean[k];
-    if (v === null || v === undefined || v === '') continue;
-    normalized[k] = (k === 'smt_diambil') ? Number(v) : v;
-  }
-
-  // === 4 format kandidat, dicoba berurutan ===
-  
-  // const result = await this.insertTranskripMahasiswa( { record: normalized } );
-  const attempts = [
-    {
-      name: 'record sebagai object',
-      payload: { record: normalized },
-    },
-    // {
-    //   name: 'record sebagai object',
-    //   record: normalized,
-    // },
-   
-    // {
-    //   name: 'record sebagai JSON string',
-    //   payload: { record: JSON.stringify(normalized) },
-    // },
-    // {
-    //   name: 'flat record[k]',
-    //   payload: (() => {
-    //     const flat = {};
-    //     for (const [k, v] of Object.entries(normalized)) {
-    //       flat[`record[${k}]`] = v;
-    //     }
-    //     return flat;
-    //   })(),
-    // },
-    // {
-    //   name: 'flat langsung (tanpa wrapper)',
-    //   payload: normalized,
-    // },
-  ];
-
-  const errs = [];
-
-  for (const att of attempts) {
-    if (DEBUG_API) console.log(`[InsertTranskrip] coba: ${att.name}`, att.payload);
-
-    try {
-      const res = await this.call('InsertTranskripMahasiswa', att.payload);
-
-      if (res?.error_code === 0 || res?.error_code === undefined) {
-        if (DEBUG_API) console.log(`[InsertTranskrip] ✅ sukses via "${att.name}"`);
-        this._invalidateTranskripAll();
-        return res;
+  const append = (obj, prefix = '') => {
+    for (const k of Object.keys(obj || {})) {
+      const v = obj[k];
+      const key = prefix ? `${prefix}[${k}]` : k;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        append(v, key);   // rekursif: record => record[id_registrasi_mahasiswa]
+      } else if (v !== undefined && v !== null) {
+        form.append(key, String(v));
       }
+    }
+  };
+  append(params);
 
-      errs.push(`${att.name}: [${res?.error_code}] ${res?.error_desc || ''}`);
-      if (DEBUG_API) console.warn(`[InsertTranskrip] ❌ ${att.name}: [${res?.error_code}] ${res?.error_desc}`);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30000);
 
-      // Retry untuk error yang kemungkinan besar soal FORMAT,
-      // bukan bisnis-logika (mis. 401 token, 500 server)
-      const retryCodes = [15, 108, 109, 111, 400];
-      if (!retryCodes.includes(Number(res?.error_code))) break;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
 
-    } catch (e) {
-      errs.push(`${att.name}: ${e.message}`);
+    const text = await response.text();
+    if (!text) throw new Error(`Respon kosong dari ${method}`);
+
+    let json;
+    try { json = JSON.parse(text); }
+    catch {
+      throw new Error(`Respon bukan JSON: ${text.slice(0, 200)}`);
+    }
+
+    if (DEBUG_API) {
+      console.log(`[API Form] ${method}:`, this.ringkasData(json));
+    }
+    return json;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+// async insertTranskripMahasiswa(record) {
+//   const { _display, ...clean } = record || {};
+
+//   // Validasi
+//   if (!clean.id_registrasi_mahasiswa) throw new Error('id_registrasi_mahasiswa kosong');
+//   if (!clean.id_matkul)               throw new Error('id_matkul kosong');
+//   if (clean.smt_diambil === undefined || clean.smt_diambil === null || clean.smt_diambil === '') {
+//     throw new Error('smt_diambil kosong');
+//   }
+//   if (!clean.id_kelas_kuliah && !clean.id_nilai_transfer && !clean.id_konversi_aktivitas) {
+//     throw new Error('Butuh salah satu sumber (kelas/transfer/konversi)');
+//   }
+
+//   // Normalisasi
+//   const normalized = {};
+//   for (const k of Object.keys(clean)) {
+//     const v = clean[k];
+//     if (v === null || v === undefined || v === '') continue;
+//     normalized[k] = (k === 'smt_diambil') ? String(v) : v;   // ← STRING
+//   }
+
+//   if (DEBUG_API) console.log('[InsertTranskrip] payload:', normalized);
+
+//   // Attempt 1: JSON object
+//   let res = await this.call('InsertTranskripMahasiswa', { record: normalized });
+//   if (res?.error_code === 0 || res?.error_code === undefined) {
+//     this._invalidateTranskripAll();
+//     return res;
+//   }
+
+//   // Attempt 2: number (kalau string gagal)
+//   if (res?.error_code === 15 || res?.error_code === 400) {
+//     const numVariant = { ...normalized, smt_diambil: Number(normalized.smt_diambil) };
+//     if (DEBUG_API) console.log('[InsertTranskrip] retry: smt number', numVariant);
+//     res = await this.call('InsertTranskripMahasiswa', { record: numVariant });
+//     if (res?.error_code === 0 || res?.error_code === undefined) {
+//       this._invalidateTranskripAll();
+//       return res;
+//     }
+//   }
+
+//   throw new Error(`[${res?.error_code}] ${res?.error_desc}`);
+// }
+
+async insertTranskripMahasiswa(record) {
+  if (!record?.id_registrasi_mahasiswa) throw new Error('id_registrasi_mahasiswa kosong');
+  if (!record?.id_matkul)               throw new Error('id_matkul kosong');
+  if (record?.smt_diambil === undefined || record?.smt_diambil === null || record?.smt_diambil === '') {
+    throw new Error('smt_diambil kosong');
+  }
+
+  // WHITELIST KETAT: Hanya ambil field yang diizinkan GetDictionary
+  const normalized = {
+    id_registrasi_mahasiswa: String(record.id_registrasi_mahasiswa).trim(),
+    id_matkul:               String(record.id_matkul).trim(),
+    smt_diambil:             String(Number(record.smt_diambil) || 1),
+  };
+
+  // Pilih tepat SATU sumber nilai sesuai aturan GetDictionary
+  if (record.id_kelas_kuliah) {
+    normalized.id_kelas_kuliah = String(record.id_kelas_kuliah).trim();
+  } else if (record.id_nilai_transfer) {
+    normalized.id_nilai_transfer = String(record.id_nilai_transfer).trim();
+  } else if (record.id_konversi_aktivitas) {
+    normalized.id_konversi_aktivitas = String(record.id_konversi_aktivitas).trim();
+  } else {
+    throw new Error('Butuh salah satu sumber (kelas/transfer/konversi)');
+  }
+
+  if (DEBUG_API) console.log('[InsertTranskrip] exact payload:', JSON.stringify({ record: normalized }));
+
+  let res = await this.call('InsertTranskripMahasiswa', { record: normalized });
+  if (res?.error_code === 0 || res?.error_code === undefined) {
+    this._invalidateTranskripAll();
+    return res;
+  }
+
+  // Fallback jika versi patch Feeder meminta smt_diambil sebagai integer
+  if (res?.error_code === 15 || res?.error_code === 400) {
+    const numVariant = { ...normalized, smt_diambil: Number(normalized.smt_diambil) };
+    res = await this.call('InsertTranskripMahasiswa', { record: numVariant });
+    if (res?.error_code === 0 || res?.error_code === undefined) {
+      this._invalidateTranskripAll();
+      return res;
     }
   }
 
-  throw new Error(
-    `InsertTranskripMahasiswa gagal di ${errs.length} format.\n\n` +
-    errs.join('\n') +
-    `\n\nKalau semua gagal, buka sandbox2.php di case 'InsertTranskripMahasiswa' ` +
-    `dan lihat bagaimana \$input['record'] di-decode.`
-  );
+  throw new Error(`[${res?.error_code}] ${res?.error_desc}`);
 }
 
+  // async deleteTranskripMahasiswa(key) {
+  //   const res = await this.call('DeleteTranskripMahasiswa', { key });
 
+  //   // 112 = tidak ada data. Bukan error fatal — record memang belum ada.
+  //   if (res?.error_code === 112) {
+  //     if (DEBUG_API) console.log('[DeleteTranskrip] 112: record tidak ada, dianggap OK');
+  //     this._invalidateTranskripAll();
+  //     return { error_code: 0, error_desc: 'Tidak ada data (dianggap sukses)', _noop: true };
+  //   }
 
-  async deleteTranskripMahasiswa(key) {
-    const result = await this.callSafe('DeleteTranskripMahasiswa', 
-      { key: {
-        id_registrasi_mahasiswa: key.id_registrasi_mahasiswa,
-        id_matkul: key.id_matkul
-      }
+  //   if (res?.error_code !== undefined && res.error_code !== 0) {
+  //     throw new Error(`[${res.error_code}] ${res.error_desc || 'DeleteTranskripMahasiswa gagal'}`);
+  //   }
 
-       });
-    this._invalidateTranskripAll();
-    return result;
-  }
+  //   this._invalidateTranskripAll();
+  //   return res;
+  // }
 
 
 }

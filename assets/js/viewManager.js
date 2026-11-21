@@ -5,6 +5,9 @@ import { renderInsertView } from './insertWizard.js';
 import { renderDeleteView } from './deleteWizard.js';
 import { renderUpdateView } from './updateWizard.js';
 import { renderHitungTranskrip  } from './hitungTranskrip.js';
+import { renderGetTranskripLulus } from './getTranskripLulus.js';
+
+import { renderTestInsert } from './test.js';
 
 export function initViewManager(mainContent) {
   const navButtons = document.querySelectorAll('#sidebar-nav .nav-btn');
@@ -28,11 +31,16 @@ export function initViewManager(mainContent) {
       case 'update':
         renderUpdateView(mainContent);
         break;
+      case 'getTranskrip':
+        renderGetTranskripLulus(mainContent);
+        break;
       case 'referensi':
         await renderReferensiView(mainContent);
         break;
       case 'transkrip':
         renderHitungTranskrip(mainContent);
+        
+// renderTestInsert(document.getElementById('main-content'));
         break;
       case 'config':
         renderConfigView(mainContent);
