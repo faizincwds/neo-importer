@@ -8,6 +8,27 @@ import { showToast } from './utils.js';
 // ============================================================
 const MIN_SKS_LULUS = 144;   // syarat minimal kelulusan S1
 
+// ------------------------------------------------------------
+// Validasi NIM: hanya huruf+angka atau hanya angka
+//   Valid  : "MP01170013", "2021001", "12345678"
+//   Invalid: "MP 0117", "MP-0117", "MP.0117", "0117/001"
+// ------------------------------------------------------------
+const NIM_MIN = 10;
+const NIM_MAX = 15;
+const NIM_RE = new RegExp(`^[A-Z0-9]{${NIM_MIN},${NIM_MAX}}$`);
+
+function validateNims(nims) {
+  const valid = [];
+  const invalid = [];
+
+  for (const raw of nims) {
+    const nim = raw.toUpperCase();
+    if (NIM_RE.test(nim)) valid.push(nim);
+    else invalid.push(raw); // laporkan bentuk asli agar user tahu
+  }
+  return { valid, invalid };
+}
+
 // ============================================================
 // HELPER FORMAT TANGGAL & TAHUN
 // ============================================================
@@ -185,6 +206,11 @@ export async function renderGetTranskripLulus(container) {
       <textarea id="tl-nims" rows="6"
         placeholder="MP01170013&#10;MP01170015&#10;PG01170009"
         class="w-full px-3 py-2 text-sm border rounded-lg dark:bg-gray-700 dark:border-gray-600 font-mono"></textarea>
+        <p class="mt-1 text-xs text-gray-500">
+          💡 Format NIM: <strong>${NIM_MIN}-${NIM_MAX} karakter</strong>, hanya <strong>huruf dan/atau angka</strong>
+          (contoh: <code>MP01170013</code> atau <code>2021001</code>).
+          Karakter lain (spasi, <code>-</code>, <code>.</code>, <code>/</code>) akan ditolak.
+        </p>
 
       <div class="flex gap-2 mt-3 flex-wrap">
         <button id="tl-btn-proses"
@@ -733,10 +759,43 @@ export async function renderGetTranskripLulus(container) {
     }
   }
 
+  
   // ------------------------------------------------------------
   // Event handlers
   // ------------------------------------------------------------
-  elBtnProses.addEventListener('click', () => processNims(parseNims(elNims.value)));
+  elBtnProses.addEventListener('click', () => {
+    const nims = parseNims(elNims.value);
+
+    if (!nims.length) {
+      showToast('Masukkan minimal 1 NIM', 'warning');
+      elStatus.innerHTML = '<span class="text-amber-600">⚠️ Daftar NIM masih kosong.</span>';
+      return;
+    }
+
+    const { valid, invalid } = validateNims(nims);
+
+    if (invalid.length) {
+      const contoh = invalid.slice(0, 5).map(s => `"${s}"`).join(', ');
+      const sisa   = invalid.length > 5 ? ` dan ${invalid.length - 5} lainnya` : '';
+
+      elStatus.innerHTML =
+      `<div class="mt-2 p-2 rounded bg-red-50 dark:bg-red-900/20 text-xs text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800">` +
+      `  ⛔ ${invalid.length} NIM tidak valid: ` +
+      ` <strong> ${esc(contoh)}${esc(sisa)} </strong>. ` +
+      `NIM harus <strong>10–15 karakter</strong>, hanya berisi <strong>huruf A–Z dan/atau angka 0–9</strong> ` +
+      `(tanpa spasi atau karakter khusus).</span>`;
+      `</div>`;
+
+      showToast(
+        ` Terdapat ${invalid.length} NIM tidak valid.`,
+        'error'
+      );
+      return; //  jangan lanjut proses
+    }
+
+    processNims(valid);
+  });
+
   elBtnExportXlsx.addEventListener('click', exportExcel);
   elBtnExportCsv.addEventListener('click', exportCsv);
 
@@ -748,5 +807,10 @@ export async function renderGetTranskripLulus(container) {
     elStatus.innerHTML = '';
     elBtnExportXlsx.classList.add('hidden');
     elBtnExportCsv.classList.add('hidden');
+  });
+
+  // (opsional) bersihkan pesan error saat user mulai mengetik ulang
+  elNims.addEventListener('input', () => {
+    if (elStatus.querySelector('.text-red-500')) elStatus.innerHTML = '';
   });
 }

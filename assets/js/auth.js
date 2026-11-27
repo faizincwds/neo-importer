@@ -14,6 +14,7 @@ export async function handleLogin(apiUrl, apiType, username, password) {
     if (DEBUG_API)console.log('Token response:', tokenData);
 
     if (!api.token) {
+        clearAllCache();
       throw new Error('Token tidak ditemukan');
     }
 
@@ -43,4 +44,29 @@ export function logout() {
   // 2. Hapus seluruh cache referensi
   clearAllCache();
 
+}
+
+// ============================================================
+// AUTO-LOGOUT SAAT TOKEN EXPIRED
+// ============================================================
+let _logoutInProgress = false;
+
+function handleTokenExpiredEvent(e) {
+  if (_logoutInProgress) return;
+  _logoutInProgress = true;
+
+  console.warn('[Auth] Token expired:', e.detail);
+  showToast('Sesi berakhir. Silakan login kembali.', 'warning');
+
+  // Bersihkan kredensial + cache
+  logout();
+
+  // Reload ke halaman login setelah toast terbaca
+  setTimeout(() => location.reload(), 1500);
+}
+
+// Register once (idempotent) — dijalankan saat module pertama kali di-import
+if (typeof window !== 'undefined' && !window.__nf_tokenListenerRegistered) {
+  window.__nf_tokenListenerRegistered = true;
+  window.addEventListener('nf:token-expired', handleTokenExpiredEvent);
 }

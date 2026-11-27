@@ -8,14 +8,78 @@ export class NeoFeederAPI {
     this._memCache = new Map();      // ← cache di memori (hindari JSON.parse berulang)
     this._pendingFetch = new Map();  // ← dedup fetch paralel untuk key yang sama
     this.persistCache = true;   // ← default: aktif untuk mode normal
+    this._loggingOut = false;   // ← guard anti double-logout
   }
 
   _escSql(str) {
     return String(str ?? '').replace(/'/g, "''");
   }
 
+    /**
+   * Deteksi apakah payload error menandakan token invalid/expired.
+   * Neo Feeder pakai error_code 100/102 untuk token issue.
+   */
+  _isTokenError(payload) {
+    if (!payload) return false;
+
+    // Cek error_code
+    const code = Number(payload.error_code);
+    if ([100, 102, 401, 403].includes(code)) return true;
+
+    // Fallback: cek pesan
+    const desc = String(
+      payload.error_desc ||
+      payload.error_description ||
+      payload.error ||
+      ''
+    ).toLowerCase();
+
+    if (!desc) return false;
+
+    const hasTokenWord =
+      desc.includes('token') ||
+      desc.includes('sesi') ||
+      desc.includes('session') ||
+      desc.includes('login');
+
+    const hasErrorWord =
+      desc.includes('expired') ||
+      desc.includes('invalid') ||
+      desc.includes('tidak ada') ||
+      desc.includes('tidak valid') ||
+      desc.includes('kadaluarsa') ||
+      desc.includes('berakhir');
+
+    return hasTokenWord && hasErrorWord;
+  }
+
+  /**
+   * Trigger auto-logout via event — hanya sekali per instance.
+   * Tidak throw, hanya memberi tahu UI.
+   */
+  _triggerAutoLogout(reason) {
+    if (this._loggingOut) return;
+    this._loggingOut = true;
+
+    // Clear token segera untuk stop request berikutnya di instance ini
+    this.token = '';
+    try { localStorage.removeItem(STORAGE_KEYS.TOKEN); } catch (_) {}
+
+    if (DEBUG_API) console.warn('[API] Auto-logout trigger:', reason);
+
+    // Dispatch event — auth.js akan handle toast + logout + reload
+    try {
+      window.dispatchEvent(new CustomEvent('nf:token-expired', {
+        detail: { reason, timestamp: Date.now() }
+      }));
+    } catch (e) {
+      console.warn('[API] Gagal dispatch event nf:token-expired:', e);
+    }
+  }
+
   setToken(token) {
     this.token = token;
+    this._loggingOut = false;   // ← reset guard
     localStorage.setItem(STORAGE_KEYS.TOKEN, token);
   }
 
@@ -34,15 +98,13 @@ export class NeoFeederAPI {
     const isWrite = /^(Insert|Update|Delete|Set)/.test(method);
 
     if (DEBUG_API) {
-      console.log(`[Debug API WARN] Request Payload ${method}`, { payload });
-      console.log(`[API Request] ${method}`, { url, ...params});
+      console.log(`[API Request] ${method}`, { url, payload});
     }
 
     if (isWrite) {
       loggerInst.log('api', `Mengirim permintaan: ${method}`, {
-        url,
-        method,
-        params
+         method,
+        ...params
       });
     }
 
@@ -64,6 +126,10 @@ export class NeoFeederAPI {
         // Catat error HTTP
         loggerInst.log('error', `Gagal terhubung API: HTTP ${response.status}`, { status: response.status, respon: errorText });
         if (DEBUG_API) console.error(`[API ERROR] HTTP ${response.status}`, errorText);
+        // HTTP 401/403 → unauthorized (token expired/invalid)
+        if ([401, 403].includes(response.status) && method !== 'GetToken') {
+          this._triggerAutoLogout(`HTTP ${response.status}`);
+        }
         throw new Error(`HTTP ${response.status} - ${response.statusText}`);
       }
 
@@ -89,6 +155,10 @@ export class NeoFeederAPI {
         const msg = typeof json.error === 'string' ? json.error : json.error_description || 'Unknown error';
         // Catat error dari API Neo Feeder
         loggerInst.log('error', `API menolak permintaan: ${msg}`, json);
+        // Cek apakah ini token error (sebelum lempar)
+        if (method !== 'GetToken' && this._isTokenError(json)) {
+          this._triggerAutoLogout(msg);
+        }
         throw new Error(msg);
       }
 
@@ -103,6 +173,11 @@ export class NeoFeederAPI {
       const hasApiError = json.error_code !== undefined && json.error_code !== 0;
 
       if (hasApiError) {
+        //  Cek token error — skip untuk GetToken (login failure bukan expired)
+        if (method !== 'GetToken' && this._isTokenError(json)) {
+          this._triggerAutoLogout(json.error_desc || `error_code ${json.error_code}`);
+          throw new Error(`[${json.error_code}] ${json.error_desc || 'Invalid Token'}`);
+        }
         if (isWrite) {
           let actionText = 'diimport';
           if (method.startsWith('Update')) actionText = 'diupdate';
@@ -1829,104 +1904,6 @@ _invalidateTranskripAll() {
     throw new Error(`[${res?.error_code}] ${res?.error_desc || 'Unknown'}`);
   }
 
-  
-
-async callForm(method, params = {}) {
-  const baseUrl = localStorage.getItem(STORAGE_KEYS.API_URL) || 'http://localhost:3003';
-  const apiType = localStorage.getItem(STORAGE_KEYS.API_TYPE) || 'live2.php';
-  const url = `${baseUrl}/ws/${apiType}`;
-
-  // Bangun form-urlencoded dengan format nested: record[k]=v
-  const form = new URLSearchParams();
-  form.append('act', method);
-  if (this.token) form.append('token', this.token);
-
-  const append = (obj, prefix = '') => {
-    for (const k of Object.keys(obj || {})) {
-      const v = obj[k];
-      const key = prefix ? `${prefix}[${k}]` : k;
-      if (v && typeof v === 'object' && !Array.isArray(v)) {
-        append(v, key);   // rekursif: record => record[id_registrasi_mahasiswa]
-      } else if (v !== undefined && v !== null) {
-        form.append(key, String(v));
-      }
-    }
-  };
-  append(params);
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 30000);
-
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: form.toString(),
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    const text = await response.text();
-    if (!text) throw new Error(`Respon kosong dari ${method}`);
-
-    let json;
-    try { json = JSON.parse(text); }
-    catch {
-      throw new Error(`Respon bukan JSON: ${text.slice(0, 200)}`);
-    }
-
-    if (DEBUG_API) {
-      console.log(`[API Form] ${method}:`, this.ringkasData(json));
-    }
-    return json;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
-// async insertTranskripMahasiswa(record) {
-//   const { _display, ...clean } = record || {};
-
-//   // Validasi
-//   if (!clean.id_registrasi_mahasiswa) throw new Error('id_registrasi_mahasiswa kosong');
-//   if (!clean.id_matkul)               throw new Error('id_matkul kosong');
-//   if (clean.smt_diambil === undefined || clean.smt_diambil === null || clean.smt_diambil === '') {
-//     throw new Error('smt_diambil kosong');
-//   }
-//   if (!clean.id_kelas_kuliah && !clean.id_nilai_transfer && !clean.id_konversi_aktivitas) {
-//     throw new Error('Butuh salah satu sumber (kelas/transfer/konversi)');
-//   }
-
-//   // Normalisasi
-//   const normalized = {};
-//   for (const k of Object.keys(clean)) {
-//     const v = clean[k];
-//     if (v === null || v === undefined || v === '') continue;
-//     normalized[k] = (k === 'smt_diambil') ? String(v) : v;   // ← STRING
-//   }
-
-//   if (DEBUG_API) console.log('[InsertTranskrip] payload:', normalized);
-
-//   // Attempt 1: JSON object
-//   let res = await this.call('InsertTranskripMahasiswa', { record: normalized });
-//   if (res?.error_code === 0 || res?.error_code === undefined) {
-//     this._invalidateTranskripAll();
-//     return res;
-//   }
-
-//   // Attempt 2: number (kalau string gagal)
-//   if (res?.error_code === 15 || res?.error_code === 400) {
-//     const numVariant = { ...normalized, smt_diambil: Number(normalized.smt_diambil) };
-//     if (DEBUG_API) console.log('[InsertTranskrip] retry: smt number', numVariant);
-//     res = await this.call('InsertTranskripMahasiswa', { record: numVariant });
-//     if (res?.error_code === 0 || res?.error_code === undefined) {
-//       this._invalidateTranskripAll();
-//       return res;
-//     }
-//   }
-
-//   throw new Error(`[${res?.error_code}] ${res?.error_desc}`);
-// }
 
 async insertTranskripMahasiswa(record) {
   if (!record?.id_registrasi_mahasiswa) throw new Error('id_registrasi_mahasiswa kosong');
@@ -1953,7 +1930,7 @@ async insertTranskripMahasiswa(record) {
     throw new Error('Butuh salah satu sumber (kelas/transfer/konversi)');
   }
 
-  if (DEBUG_API) console.log('[InsertTranskrip] exact payload:', JSON.stringify({ record: normalized }));
+  if (DEBUG_API) console.log('[DEBUG InsertTranskrip] exact payload:', { record: normalized });
 
   let res = await this.call('InsertTranskripMahasiswa', { record: normalized });
   if (res?.error_code === 0 || res?.error_code === undefined) {
@@ -1962,35 +1939,135 @@ async insertTranskripMahasiswa(record) {
   }
 
   // Fallback jika versi patch Feeder meminta smt_diambil sebagai integer
-  if (res?.error_code === 15 || res?.error_code === 400) {
-    const numVariant = { ...normalized, smt_diambil: Number(normalized.smt_diambil) };
-    res = await this.call('InsertTranskripMahasiswa', { record: numVariant });
-    if (res?.error_code === 0 || res?.error_code === undefined) {
-      this._invalidateTranskripAll();
-      return res;
-    }
-  }
+  // if (res?.error_code === 15 || res?.error_code === 400) {
+  //   const numVariant = { ...normalized, smt_diambil: Number(normalized.smt_diambil) };
+  //   res = await this.call('InsertTranskripMahasiswa', { record: numVariant });
+  //   if (res?.error_code === 0 || res?.error_code === undefined) {
+  //     this._invalidateTranskripAll();
+  //     return res;
+  //   }
+  // }
 
   throw new Error(`[${res?.error_code}] ${res?.error_desc}`);
 }
 
-  // async deleteTranskripMahasiswa(key) {
-  //   const res = await this.call('DeleteTranskripMahasiswa', { key });
 
-  //   // 112 = tidak ada data. Bukan error fatal — record memang belum ada.
-  //   if (res?.error_code === 112) {
-  //     if (DEBUG_API) console.log('[DeleteTranskrip] 112: record tidak ada, dianggap OK');
-  //     this._invalidateTranskripAll();
-  //     return { error_code: 0, error_desc: 'Tidak ada data (dianggap sukses)', _noop: true };
-  //   }
+// async insertTranskripMahasiswa(record) {
+//   if (!record?.id_registrasi_mahasiswa) throw new Error('id_registrasi_mahasiswa kosong');
+//   if (!record?.id_matkul)               throw new Error('id_matkul kosong');
+//   if (record?.smt_diambil === undefined || record?.smt_diambil === null || record?.smt_diambil === '') {
+//     throw new Error('smt_diambil kosong');
+//   }
 
-  //   if (res?.error_code !== undefined && res.error_code !== 0) {
-  //     throw new Error(`[${res.error_code}] ${res.error_desc || 'DeleteTranskripMahasiswa gagal'}`);
-  //   }
+//   // WHITELIST KETAT: hanya field yang diizinkan GetDictionary
+//   const normalized = {
+//     id_registrasi_mahasiswa: String(record.id_registrasi_mahasiswa).trim(),
+//     id_matkul:               String(record.id_matkul).trim(),
+//     smt_diambil:             String(Number(record.smt_diambil) || 1),
+//   };
 
-  //   this._invalidateTranskripAll();
-  //   return res;
-  // }
+//   if (record.id_kelas_kuliah) {
+//     normalized.id_kelas_kuliah = String(record.id_kelas_kuliah).trim();
+//   } else if (record.id_nilai_transfer) {
+//     normalized.id_nilai_transfer = String(record.id_nilai_transfer).trim();
+//   } else if (record.id_konversi_aktivitas) {
+//     normalized.id_konversi_aktivitas = String(record.id_konversi_aktivitas).trim();
+//   } else {
+//     throw new Error('Butuh salah satu sumber (kelas/transfer/konversi)');
+//   }
+
+//   // Kandidat payload — dicoba dalam urutan ini untuk tiap attempt
+//   const variants = [
+//     { name: 'record object (smt string)', payload: { record: normalized } },
+//     { name: 'record object (smt number)', payload: { record: { ...normalized, smt_diambil: Number(normalized.smt_diambil) } } },
+//     { name: 'record as JSON string',      payload: { record: JSON.stringify(normalized) } },
+//     { name: 'flat record[k]',             payload: (() => {
+//       const flat = {};
+//       for (const [k, v] of Object.entries(normalized)) flat[`record[${k}]`] = v;
+//       return flat;
+//     })() },
+//   ];
+
+//   // Delay antar attempt (ms) — beri waktu server commit delete
+//   // attempt 0: langsung
+//   // attempt 1: +1000ms
+//   // attempt 2: +2500ms
+//   // attempt 3: +5000ms
+//   const retryDelays = [0, 1000, 2500, 5000];
+//   const errors = [];
+//   let lastRes = null;
+
+//   for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+//     if (retryDelays[attempt] > 0) {
+//       if (DEBUG_API) console.log(`[InsertTranskrip] retry attempt ${attempt + 1} — tunggu ${retryDelays[attempt]}ms (server commit delete)`);
+//       await new Promise(r => setTimeout(r, retryDelays[attempt]));
+//     }
+
+//     for (const variant of variants) {
+//       if (DEBUG_API) {
+//         console.log(`[InsertTranskrip] attempt ${attempt + 1} · ${variant.name}`, variant.payload);
+//       }
+
+//       try {
+//         const res = await this.call('InsertTranskripMahasiswa', variant.payload);
+
+//         // Sukses
+//         if (res?.error_code === 0 || res?.error_code === undefined) {
+//           if (DEBUG_API) {
+//             console.log(`[InsertTranskrip] ✅ SUKSES via "${variant.name}" pada attempt ${attempt + 1}`);
+//           }
+//           this._invalidateTranskripAll();
+//           return res;
+//         }
+
+//         // Error yang tidak akan sembuh dengan format lain → langsung throw
+//         const isFormatError = res?.error_code === 15 || res?.error_code === 400 || res?.error_code === 108;
+//         if (!isFormatError) {
+//           this._invalidateTranskripAll();
+//           throw new Error(`[${res.error_code}] ${res.error_desc || 'InsertTranskripMahasiswa gagal'}`);
+//         }
+
+//         errors.push(`attempt ${attempt + 1} · ${variant.name}: [${res.error_code}] ${res.error_desc || ''}`);
+//         lastRes = res;
+//       } catch (e) {
+//         // Network/timeout → jangan coba format lain di attempt yang sama, tapi lanjut ke attempt berikutnya
+//         if (e.message.includes('Timeout') || e.message.includes('fetch')) {
+//           errors.push(`attempt ${attempt + 1} · ${variant.name}: ${e.message}`);
+//           break;  // break inner loop, lanjut ke attempt berikut
+//         }
+//         throw e;
+//       }
+//     }
+//   }
+
+//   // Semua attempt & format gagal
+//   if (DEBUG_API) console.error('[InsertTranskrip] SEMUA GAGAL:', errors);
+//   throw new Error(
+//     `InsertTranskripMahasiswa gagal setelah ${retryDelays.length} attempt × ${variants.length} format.\n\n` +
+//     errors.join('\n') +
+//     `\n\nKemungkinan: server belum commit delete, atau Neo Feeder versi ini butuh format berbeda. ` +
+//     `Cek debug log [InsertTranskrip] di Console untuk detail tiap percobaan.`
+//   );
+// }
+
+
+  async deleteTranskripMahasiswa(key) {
+    const res = await this.call('DeleteTranskripMahasiswa', { key });
+
+    // 112 = tidak ada data. Bukan error fatal — record memang belum ada.
+    if (res?.error_code === 112) {
+      if (DEBUG_API) console.log('[DeleteTranskrip] 112: record tidak ada, dianggap OK');
+      this._invalidateTranskripAll();
+      return { error_code: 0, error_desc: 'Tidak ada data (dianggap sukses)', _noop: true };
+    }
+
+    if (res?.error_code !== undefined && res.error_code !== 0) {
+      throw new Error(`[${res.error_code}] ${res.error_desc || 'DeleteTranskripMahasiswa gagal'}`);
+    }
+
+    this._invalidateTranskripAll();
+    return res;
+  }
 
 
 }

@@ -130,6 +130,154 @@ export async function renderTestInsert(container) {
     userChecked: new Map(),   // recKey -> boolean (override user)
   };
 
+    /* ---------------- Queue & debounce infra ---------------- */
+  const _opQueue = [];
+  let _opRunning = false;
+  let _reloadTimer = null;
+
+  function enqueueOp(fn) {
+    return new Promise((resolve, reject) => {
+      _opQueue.push({ fn, resolve, reject });
+      if (!_opRunning) runQueue();
+    });
+  }
+
+  async function runQueue() {
+    if (_opRunning) return;
+    _opRunning = true;
+    while (_opQueue.length) {
+      const { fn, resolve, reject } = _opQueue.shift();
+      try {
+        resolve(await fn());
+      } catch (e) {
+        reject(e);
+      }
+    }
+    _opRunning = false;
+    scheduleReload(300);   // 1× reload setelah queue kosong
+  }
+
+  function scheduleReload(delay = 300) {
+    if (_reloadTimer) clearTimeout(_reloadTimer);
+    _reloadTimer = setTimeout(async () => {
+      _reloadTimer = null;
+      await reloadTranskripOnly();
+    }, delay);
+  }
+
+  /** Bangun payload insert dari record raw. */
+  function buildPayload(record) {
+    const regId = state.selected?.regId || '';
+    const payload = {
+      id_registrasi_mahasiswa: regId,
+      id_matkul:               record.id_matkul,
+      smt_diambil:             Number(record.smt_diambil) || 1,
+    };
+    if (record.id_kelas_kuliah)          payload.id_kelas_kuliah        = record.id_kelas_kuliah;
+    else if (record.id_nilai_transfer)   payload.id_nilai_transfer      = record.id_nilai_transfer;
+    else if (record.id_konversi_aktivitas) payload.id_konversi_aktivitas = record.id_konversi_aktivitas;
+    return payload;
+  }
+
+  /** Insert otomatis — hapus dulu jika sudah ada, lalu insert. */
+  async function autoInsert(record) {
+  const regId = state.selected?.regId || '';
+  const payload = buildPayload(record);
+
+  if (DEBUG_API) {
+    console.log(`[AutoInsert] ${record.kode_mata_kuliah} payload:`, JSON.parse(JSON.stringify(payload)));
+    console.log(`[AutoInsert] matchStatus=${record._matchStatus}, hasFinal=${!!record._finalRecord}`);
+  }
+
+  // Kalau record saat ini ada di transkrip → hapus dulu
+  if (record._matchStatus === 'winner' || record._finalRecord) {
+    try {
+      await api.deleteTranskripMahasiswa({
+        id_registrasi_mahasiswa: regId,
+        id_matkul:               record.id_matkul,
+      });
+      addLog('info', `Hapus lama: ${record.kode_mata_kuliah}`);
+
+      // ⏳ Verifikasi delete benar-benar menghilangkan record
+      await new Promise(r => setTimeout(r, 800));
+      const verify = await api.getTranskripMahasiswa(
+        { id_registrasi_mahasiswa: regId },
+        true  // force refresh
+      );
+      const arr = Array.isArray(verify) ? verify : (verify?.data || []);
+      const stillThere = arr.some(t => String(t.id_matkul) === String(record.id_matkul));
+
+      if (stillThere) {
+        addLog('warning', `Delete belum efektif — coba delete ulang + tunggu 2s`);
+        await api.deleteTranskripMahasiswa({
+          id_registrasi_mahasiswa: regId,
+          id_matkul:               record.id_matkul,
+        });
+        await new Promise(r => setTimeout(r, 2000));
+      } else {
+        addLog('info', `✓ Verifikasi: record sudah hilang dari transkrip`);
+      }
+    } catch (e) {
+      if (!/112/.test(e.message)) {
+        throw new Error(`Gagal hapus lama: ${e.message}`);
+      }
+    }
+  }
+
+  // Insert dengan retry (sudah ada di api.js)
+  const res = await api.insertTranskripMahasiswa(payload);
+  addLog('success', `Insert ${record.kode_mata_kuliah} (${record.nilai_huruf}): OK`, res);
+  return res;
+}
+
+  /** Delete otomatis — skip kalau memang belum ada di transkrip. */
+  async function autoDelete(record) {
+    const regId = state.selected?.regId || '';
+
+    if (record._matchStatus !== 'winner' && !record._finalRecord) {
+      addLog('info', `Skip delete ${record.kode_mata_kuliah}: belum ada di transkrip`);
+      return { skipped: true };
+    }
+
+    try {
+      const res = await api.deleteTranskripMahasiswa({
+        id_registrasi_mahasiswa: regId,
+        id_matkul:               record.id_matkul,
+      });
+      addLog('success', `Delete ${record.kode_mata_kuliah}: OK`, res);
+      return res;
+    } catch (e) {
+      if (/112/.test(e.message)) {
+        addLog('info', `Delete ${record.kode_mata_kuliah}: 112 (belum ada) → OK`);
+        return { skipped: true };
+      }
+      throw e;
+    }
+  }
+
+  /** Reload hanya transkrip final (tanpa fetch ulang raw). Cepat & cukup. */
+  async function reloadTranskripOnly() {
+    if (!state.selected) return;
+    try {
+      const resFinal = await api.getTranskripMahasiswa(
+        { id_registrasi_mahasiswa: state.selected.regId }, true
+      );
+      state.transkripFinal = Array.isArray(resFinal) ? resFinal : (resFinal?.data || []);
+
+      state.transkripMap.clear();
+      for (const t of state.transkripFinal) {
+        if (!state.transkripMap.has(t.id_matkul)) state.transkripMap.set(t.id_matkul, []);
+        state.transkripMap.get(t.id_matkul).push(t);
+      }
+
+      analyzeRecords();
+      renderTable();
+      addLog('info', `Reload: ${state.transkripFinal.length} transkrip final`);
+    } catch (e) {
+      addLog('error', `Reload transkrip: ${e.message}`);
+    }
+  }
+
   /* ---------------- HTML ---------------- */
   container.innerHTML = `
     <h2 class="text-2xl font-bold mb-2">🧪 Test Insert Transkrip</h2>
@@ -226,8 +374,10 @@ export async function renderTestInsert(container) {
         </table>
       </div>
       <p class="text-xs text-gray-500 mt-2">
-        ⬤ <b>Default checked</b>: winner pada grup MK dobel, atau MK tunggal yang match
-        di <code>GetTranskripMahasiswa</code>. Semua checkbox <b>enabled</b> — user bebas toggle.
+        ⬤ <b>Centang</b> = insert otomatis ke transkrip ·
+        <b>Hapus centang</b> = delete otomatis dari transkrip.
+        Klik <b>Test Selected</b> untuk proses massal sekaligus.
+        <span class="text-amber-600">⚠ Aktifkan <b>Dry-run</b> jika hanya ingin simulasi.</span>
       </p>
     </div>
 
@@ -341,10 +491,13 @@ export async function renderTestInsert(container) {
         `).join('')}
       </div>`;
 
+    // ✅ Bind tombol pilih mahasiswa (yang benar)
     el.searchRes.querySelectorAll('.ti-pick').forEach(btn => {
       btn.addEventListener('click', () => {
         const idx = parseInt(btn.getAttribute('data-idx'), 10);
-        selectMahasiswa(state.matched[idx]);
+        if (!isNaN(idx) && state.matched[idx]) {
+          selectMahasiswa(state.matched[idx]);
+        }
       });
     });
 
@@ -597,14 +750,9 @@ export async function renderTestInsert(container) {
       });
     });
 
-    // Bind checkbox change
+    // Bind checkbox change → handleToggle (auto insert/delete)
     el.tbody.querySelectorAll('.ti-row-check').forEach(cb => {
-      cb.addEventListener('change', () => {
-        const key = cb.getAttribute('data-key');
-        state.userChecked.set(key, cb.checked);
-        updateSelectAllState();
-        updateSelectedCount();
-      });
+      cb.addEventListener('change', () => handleToggle(cb));
     });
 
     // Summary utama
@@ -667,7 +815,6 @@ export async function renderTestInsert(container) {
     updateSelectAllState();
     updateSelectedCount();
     el.selectAll.disabled = false;
-    el.selectAll.checked = false;
   }
 
   /* ---------------- 8) Select-all ---------------- */
@@ -686,14 +833,71 @@ export async function renderTestInsert(container) {
   }
 
   el.selectAll.addEventListener('change', () => {
-    const checked = el.selectAll.checked;
-    el.tbody.querySelectorAll('.ti-row-check').forEach(cb => {
-      cb.checked = checked;
-      const key = cb.getAttribute('data-key');
-      state.userChecked.set(key, checked);
-    });
-    updateSelectedCount();
+  // ⚠️ Select-all hanya menandai visual, TIDAK auto insert/delete massal.
+  // Untuk eksekusi massal, user pakai tombol "Test Selected".
+  const checked = el.selectAll.checked;
+  el.tbody.querySelectorAll('.ti-row-check').forEach(cb => {
+    cb.checked = checked;
+    const key = cb.getAttribute('data-key');
+    state.userChecked.set(key, checked);
   });
+  updateSelectedCount();
+});
+
+
+    /* ---------------- 8b) Auto insert/delete saat toggle ---------------- */
+  async function handleToggle(cb) {
+    if (!state.selected) return;
+
+    const key   = cb.getAttribute('data-key');
+    const idx   = parseInt(cb.getAttribute('data-idx'), 10);
+    const record = state.sortedRecords[idx];
+    if (!record) return;
+
+    const newChecked  = cb.checked;
+    const prevChecked = state.userChecked.has(key)
+      ? state.userChecked.get(key)
+      : defaultChecked(record);
+
+    const dryRun = el.dryrun.checked;
+
+    // DRY RUN: log saja, tidak eksekusi
+    if (dryRun) {
+      addLog('info',
+        `DRY ${newChecked ? 'insert' : 'delete'}: ${record.kode_mata_kuliah} (${record.nilai_huruf})`,
+        newChecked ? buildPayload(record) : { id_matkul: record.id_matkul, regId: state.selected.regId }
+      );
+      state.userChecked.set(key, newChecked);
+      updateSelectedCount();
+      updateSelectAllState();
+      return;
+    }
+
+    // Optimistic UI
+    state.userChecked.set(key, newChecked);
+    cb.disabled = true;
+    const tr = cb.closest('tr');
+    if (tr) tr.classList.add('opacity-50', 'pointer-events-none');
+
+    try {
+      await enqueueOp(async () => {
+        if (newChecked) await autoInsert(record);
+        else            await autoDelete(record);
+      });
+    } catch (e) {
+      // Revert state kalau gagal
+      state.userChecked.set(key, prevChecked);
+      if (cb.isConnected) cb.checked = prevChecked;
+      addLog('error', `${newChecked ? 'Insert' : 'Delete'} ${record.kode_mata_kuliah}: ${e.message}`);
+    } finally {
+      if (cb.isConnected) {
+        cb.disabled = false;
+        if (tr) tr.classList.remove('opacity-50', 'pointer-events-none');
+      }
+      updateSelectedCount();
+      updateSelectAllState();
+    }
+  }
 
   /* ---------------- 9) Test insert satu record ---------------- */
   async function testInsert(record) {

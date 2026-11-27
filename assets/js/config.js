@@ -1,15 +1,15 @@
-export const DEBUG_API = true; // true untuk menampilkan log API di console
+export const DEBUG_API = false; // true untuk menampilkan log API di console
 export const API_BASE = localStorage.getItem('nf_api_url') || 'http://localhost:3003';
 export const API_TYPE = localStorage.getItem('nf_api_type') || 'live2.php';
 
 export const IMPORT_DEFAULTS = {
   batchSize: 50, // (jumlah baris per batch)
-  delay: 10, // (jeda antar baris dalam milidetik)
-  concurrency: 7,     // ← BARU: jumlah request paralel
+  delay: 30, // (jeda antar baris dalam milidetik)
+  concurrency: 7, //default (7). Naikkan ke 10–15: Jika Neo Feeder berjalan di dedicated server dengan spesifikasi tinggi (8+ vCPU, RAM 16 GB ke atas)
   retry: 0, // (jumlah percobaan ulang jika gagal)
   continueOnError: true,
   skipInvalid: true,
-  timeout: 30000,
+  timeout: 60000,
   autoSaveLog: true,
   autoBackup: true,
 };
