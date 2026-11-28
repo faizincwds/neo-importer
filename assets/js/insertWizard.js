@@ -21,6 +21,8 @@ const METHOD_GROUPS = {
     { value: 'InsertKelasKuliah', label: '[Add] Kelas Perkuliahan' },
     { value: 'InsertDosenPengajarKelasKuliah', label: '[Add] Dosen Pengajar Kelas' },
     { value: 'InsertPesertaKelasKuliah', label: '[Add] Peserta Kelas' },
+  ],
+  'Rencana Pembelajaran Kelas (Makul)': [
     { value: 'InsertKomponenEvaluasiKelas', label: '[Add] Komponen Evaluasi Kelas' },
   ],
   'Nilai Perkuliahan Kelas (KHS)': [
@@ -1763,7 +1765,7 @@ export function renderInsertView(container) {
 
     // Nama file sesuai method
     const templateFileName = TEMPLATE_FILES[selectedMethod] || '';
-    const filePath = `template/insert/${templateFileName}`;
+    const filePath = `./assets/template/insert/${templateFileName}`;
 
     // Buat link unduh sementara
     const link = document.createElement('a');

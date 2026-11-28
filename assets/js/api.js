@@ -98,7 +98,7 @@ export class NeoFeederAPI {
     const isWrite = /^(Insert|Update|Delete|Set)/.test(method);
 
     if (DEBUG_API) {
-      console.log(`[API Request] ${method}`, { url, payload});
+      console.log(`[API Request Payload] ${method}`, { url, payload});
     }
 
     if (isWrite) {

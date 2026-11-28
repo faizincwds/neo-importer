@@ -1,6 +1,6 @@
 // hitungTranskrip.js — Clean version
 import { NeoFeederAPI } from './api.js';
-import { DEBUG_API } from './config.js';
+import { DEBUG_API, STORAGE_KEYS } from './config.js';
 import { Logger } from './logger.js';
 
 /* ============================================================
@@ -89,14 +89,30 @@ function normalizeRaw(r, source, fallbackRegId, idPeriodeMasuk) {
     out.nilai_angka      = r.nilai_angka ?? null;
     out.id_semester      = r.id_semester || '';
     out.id_kelas_kuliah  = r.id_kelas_kuliah || null;
+
   } else if (source === 'transfer') {
     out.kode_mata_kuliah   = r.kode_matkul_diakui || r.kode_mata_kuliah || '';
     out.nama_mata_kuliah   = r.nama_mata_kuliah_diakui || r.nama_mata_kuliah || '';
     out.sks_mata_kuliah    = parseFloat(r.sks_mata_kuliah_diakui || r.sks_mata_kuliah) || 0;
     out.nilai_huruf        = r.nilai_huruf_diakui || r.nilai_huruf || '';
     out.nilai_angka        = r.nilai_angka_diakui ?? r.nilai_angka ?? null;
+    out.nilai_indeks       = r.nilai_indeks ?? r.nilai_indeks_diakui ?? null;
     out.id_semester        = r.id_semester || '';
     out.id_nilai_transfer  = r.id_transfer || r.id_nilai_transfer || null;
+
+    // ⚠️ WORKAROUND: server kadang taruh INDEKS di field nilai_angka,
+    //    bukan nilai_angka asli 0-100. Deteksi: kalau angka 0..4 → itu indeks.
+    const angkaNum = parseFloat(out.nilai_angka);
+    if (Number.isFinite(angkaNum) && angkaNum >= 0 && angkaNum <= 4) {
+      if (out.nilai_indeks == null) out.nilai_indeks = angkaNum;
+      out.nilai_angka = null;   // kolom Angka → "—" (sesuai permintaan)
+    }
+
+    // ✅ Fallback: kalau masih null, derive indeks dari huruf
+    if (out.nilai_indeks == null && out.nilai_huruf) {
+      const pts = GRADE_POINTS[String(out.nilai_huruf).trim().toUpperCase()];
+      if (pts !== undefined) out.nilai_indeks = pts;
+    }
   } else if (source === 'konversi') {
     out.kode_mata_kuliah       = r.kode_mata_kuliah || r.kode_matkul || '';
     out.nama_mata_kuliah       = r.nama_mata_kuliah || '';
@@ -355,18 +371,20 @@ export async function renderHitungTranskrip(container) {
               <th class="px-2 py-2 text-left">Kode MK</th>
               <th class="px-2 py-2 text-left">Mata Kuliah</th>
               <th class="px-2 py-2 text-right">SKS</th>
+              <th class="px-2 py-2 text-center">Angka</th>
+              <th class="px-2 py-2 text-center">Huruf</th>
+              <th class="px-2 py-2 text-center">Indeks</th>
+              <th class="px-2 py-2 text-right">sks*Indeks</th>
+              <th class="px-2 py-2 text-center">Sumber</th>
               <th class="px-2 py-2 text-center">Sem ke</th>
               <th class="px-2 py-2 text-center" style="width:36px;">
                 <input type="checkbox" id="ht-select-all" class="rounded" title="Pilih semua" />
               </th>
-              <th class="px-2 py-2 text-center">Huruf</th>
-              <th class="px-2 py-2 text-center">Indeks</th>
-              <th class="px-2 py-2 text-center">Sumber</th>
               <th class="px-2 py-2 text-left">Catatan</th>
             </tr>
           </thead>
           <tbody id="ht-tbody">
-            <tr><td colspan="10" class="text-center py-6 text-gray-400">Pilih mahasiswa dulu.</td></tr>
+            <tr><td colspan="12" class="text-center py-6 text-gray-400">Pilih mahasiswa dulu.</td></tr>
           </tbody>
         </table>
       </div>
@@ -511,7 +529,7 @@ export async function renderHitungTranskrip(container) {
     el.meta.textContent = `NIM: ${getNim(m) || '-'} · ${getProdi(m) || '-'}`;
     el.summary.innerHTML = '';
     el.dupCard.classList.add('hidden');
-    el.tbody.innerHTML = `<tr><td colspan="10" class="text-center py-6 text-gray-400">Memuat…</td></tr>`;
+    el.tbody.innerHTML = `<tr><td colspan="12" class="text-center py-6 text-gray-400">Memuat…</td></tr>`;
     setStatus('Mencari riwayat pendidikan…');
 
     const riwayat = await resolveRiwayat(m);
@@ -552,6 +570,7 @@ export async function renderHitungTranskrip(container) {
 
   /* ---------------- Load raw + final ---------------- */
   async function loadData() {
+
     if (!state.selected) return;
     setStatus('Memuat raw + transkrip final…');
     el.btnRefresh.disabled = true;
@@ -647,20 +666,21 @@ export async function renderHitungTranskrip(container) {
     });
   }
 
-  /* ---------------- IPK ---------------- */
+  /* ---------------- IPK (dari transkrip final = state sebenarnya) ---------------- */
   function computeIPK() {
-    const groups = new Map();
-    for (const r of state.rawRecords) {
-      const k = dupKey(r);
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(r);
+    // Hitung dari transkripFinal, BUKAN rawRecords —
+    // supaya IPK update saat delete/insert ke transkrip.
+    const byMk = new Map();
+    for (const t of state.transkripFinal) {
+      const key = String(t.id_matkul || '').trim();
+      if (!key) continue;
+      // Kalau ada duplikat (harusnya tidak), ambil huruf tertinggi
+      const existing = byMk.get(key);
+      if (!existing || gradeRank(t.nilai_huruf) > gradeRank(existing.nilai_huruf)) {
+        byMk.set(key, t);
+      }
     }
-    const best = [];
-    for (const [, arr] of groups) {
-      const sorted = [...arr].sort((a, b) => gradeRank(b.nilai_huruf) - gradeRank(a.nilai_huruf));
-      if (sorted[0]) best.push(sorted[0]);
-    }
-    return hitungIPK(best);
+    return hitungIPK([...byMk.values()]);
   }
 
   /* ---------------- Default checked ---------------- */
@@ -679,7 +699,7 @@ export async function renderHitungTranskrip(container) {
     const ipk = computeIPK();
 
     if (!state.sortedRecords.length) {
-      el.tbody.innerHTML = `<tr><td colspan="10" class="text-center py-6 text-gray-400">Tidak ada data raw.</td></tr>`;
+      el.tbody.innerHTML = `<tr><td colspan="12" class="text-center py-6 text-gray-400">Tidak ada data raw.</td></tr>`;
       el.summary.innerHTML = '';
       el.dupCard.classList.add('hidden');
       el.selectAll.disabled = true;
@@ -729,20 +749,30 @@ export async function renderHitungTranskrip(container) {
                      : r._source === 'konversi' ? '<span class="text-teal-600">Konversi</span>'
                      : '—';
 
+      // Hitung nilai turunan sekali per baris
+      const angkaVal   = parseFloat(r.nilai_angka);
+      const indeksVal  = parseFloat(r.nilai_indeks);
+      const sksVal     = parseFloat(r.sks_mata_kuliah) || 0;
+      const angkaText  = Number.isFinite(angkaVal)  ? angkaVal.toFixed(2)  : '—';
+      const indeksText = Number.isFinite(indeksVal) ? indeksVal.toFixed(2) : '—';
+      const sksIndText = Number.isFinite(indeksVal) ? (sksVal * indeksVal).toFixed(2) : '—';
+
       return `
         <tr class="border-b border-gray-100 dark:border-gray-700 ${rowBg}">
           <td class="px-2 py-2 text-gray-500">${i + 1}</td>
           <td class="px-2 py-2 font-mono text-xs">${esc(r.kode_mata_kuliah || '-')}</td>
           <td class="px-2 py-2">${esc(r.nama_mata_kuliah || '-')}</td>
           <td class="px-2 py-2 text-right">${r.sks_mata_kuliah}</td>
+          <td class="px-2 py-2 text-center text-xs">${angkaText}</td>
+          <td class="px-2 py-2 text-center font-bold">${esc(r.nilai_huruf || '-')}</td>
+          <td class="px-2 py-2 text-center text-xs">${indeksText}</td>
+          <td class="px-2 py-2 text-right text-xs font-mono">${sksIndText}</td>
+          <td class="px-2 py-2 text-center text-xs">${srcLabel}</td>
           <td class="px-2 py-2 text-center">${r.smt_diambil || '?'}</td>
           <td class="px-2 py-2 text-center">
             <input type="checkbox" class="ht-row-check rounded" ${checked ? 'checked' : ''}
-                   data-key="${esc(key)}" data-idx="${i}" />
+                  data-key="${esc(key)}" data-idx="${i}" />
           </td>
-          <td class="px-2 py-2 text-center font-bold">${esc(r.nilai_huruf || '-')}</td>
-          <td class="px-2 py-2 text-center text-xs">${r.nilai_indeks ?? '-'}</td>
-          <td class="px-2 py-2 text-center text-xs">${srcLabel}</td>
           <td class="px-2 py-2 text-xs">${catatan}</td>
         </tr>`;
     }).join('');
@@ -793,7 +823,7 @@ export async function renderHitungTranskrip(container) {
         .sort((a, b) => String(a[1].winner.kode_mata_kuliah).localeCompare(String(b[1].winner.kode_mata_kuliah)))
         .map(([, g]) => {
           const attempts = g.all.map(r => {
-            const label = `${esc(r.nilai_huruf || '?')}@${r.smt_diambil || '?'} (${r._source})`;
+            const label = `${esc(r.nilai_huruf || '?')} | smt-${r.smt_diambil || '?'} (${r._source})`;
             return r._isWinner ? `<b class="text-green-600">${label}</b>` : `<span class="text-gray-500">${label}</span>`;
           }).join(' → ');
           return `
@@ -913,119 +943,380 @@ export async function renderHitungTranskrip(container) {
   }
 
   /* ---------------- Export Excel ---------------- */
-  function exportExcel() {
-    if (!state.selected || !state.sortedRecords.length) {
-      alert('Pilih mahasiswa & tunggu data selesai dimuat');
-      return;
-    }
-    if (typeof XLSX === 'undefined') {
-      alert('Library XLSX belum dimuat. Pastikan SheetJS dimuat di index.html.');
-      return;
-    }
+  // function exportExcel() {
+  //   if (!state.selected || !state.sortedRecords.length) {
+  //     alert('Pilih mahasiswa & tunggu data selesai dimuat');
+  //     return;
+  //   }
+  //   if (typeof XLSX === 'undefined') {
+  //     alert('Library XLSX belum dimuat. Pastikan SheetJS dimuat di index.html.');
+  //     return;
+  //   }
 
+  //   try {
+  //     const m = state.selected.m;
+  //     const ipk = computeIPK();
+  //     const wb = XLSX.utils.book_new();
+
+  //     /* ---- Sheet 1: Detail per record ---- */
+  //     const aoa = [];
+  //     aoa.push(['NIM', m.nim || '', 'Nama', m.nama_mahasiswa || '']);
+  //     aoa.push(['Program Studi', m.nama_program_studi || '']);
+  //     aoa.push(['Periode Masuk', labelPeriode(state.selected.riwayat?.id_periode_masuk)]);
+  //     aoa.push(['IPK', ipk.ipk.toFixed(2)]);
+  //     aoa.push(['Total SKS', ipk.totalSKS]);
+  //     aoa.push(['Total MK', ipk.jumlahMK]);
+  //     aoa.push(['Digenerate', new Date().toLocaleString('id-ID')]);
+  //     aoa.push([]);
+
+  //     aoa.push([
+  //       'No', 'Kode MK', 'Nama MK', 'SKS', 'Angka', 'Huruf', 'Indeks',
+  //       'sks*Indeks', 'Sumber', 'Smt', 'Status', 'Final Huruf', 'Catatan'
+  //     ]);
+
+  //     const statusMap = {
+  //       'winner': '✓ Final',
+  //       'loser': '⚠ Kalah',
+  //       'absent': '— Belum ada',
+  //     };
+
+  //     state.sortedRecords.forEach((r, i) => {
+  //       const status = r._matchStatus || 'absent';
+  //       const finalHuruf = r._finalRecord?.nilai_huruf || '-';
+  //       let catatan = '';
+  //       if (r._isDup) catatan = r._isWinner ? `★ Winner (${r._groupSize}×)` : `↓ Attempt kalah`;
+
+  //       const angkaVal  = parseFloat(r.nilai_angka);
+  //       const indeksVal = parseFloat(r.nilai_indeks);
+  //       const sksVal    = parseFloat(r.sks_mata_kuliah) || 0;
+  //       const angkaText = Number.isFinite(angkaVal)  ? angkaVal.toFixed(2)  : '-';
+  //       const indeksText= Number.isFinite(indeksVal) ? indeksVal.toFixed(2) : '-';
+  //       const sksIndText= Number.isFinite(indeksVal) ? (sksVal * indeksVal).toFixed(2) : '-';
+
+  //       aoa.push([
+  //         i + 1,
+  //         r.kode_mata_kuliah || '-',
+  //         r.nama_mata_kuliah || '-',
+  //         r.sks_mata_kuliah,
+  //         angkaText,
+  //         r.nilai_huruf || '-',
+  //         indeksText,
+  //         sksIndText,
+  //         r._source || '-',
+  //         r.smt_diambil || '?',
+  //         statusMap[status] || status,
+  //         finalHuruf,
+  //         catatan,
+  //       ]);
+  //     });
+
+  //     const ws1 = XLSX.utils.aoa_to_sheet(aoa);
+  //     ws1['!cols'] = [
+  //       { wch: 5 }, { wch: 12 }, { wch: 35 }, { wch: 5 }, { wch: 8 }, { wch: 8 },
+  //       { wch: 8 }, { wch: 10 }, { wch: 10 }, { wch: 5 }, { wch: 12 }, { wch: 10 }, { wch: 20 },
+  //     ];
+
+  //     XLSX.utils.book_append_sheet(wb, ws1, 'Detail');
+
+  //     /* ---- Sheet 2: Per MK (winner only) ---- */
+  //     const summaryAoa = [];
+  //     summaryAoa.push(['NIM', m.nim || '', 'Nama', m.nama_mahasiswa || '']);
+  //     summaryAoa.push(['IPK', ipk.ipk.toFixed(2), 'Total SKS', ipk.totalSKS]);
+  //     summaryAoa.push([]);
+  //     summaryAoa.push(['No', 'Kode MK', 'Nama MK', 'SKS', 'Smt', 'Nilai', 'Attempts', 'Sumber']);
+
+  //     const groups = new Map();
+  //     for (const r of state.rawRecords) {
+  //       const k = dupKey(r);
+  //       if (!groups.has(k)) groups.set(k, []);
+  //       groups.get(k).push(r);
+  //     }
+
+  //     let no = 1;
+  //     for (const [, arr] of groups) {
+  //       const sorted = [...arr].sort((a, b) => gradeRank(b.nilai_huruf) - gradeRank(a.nilai_huruf));
+  //       const winner = sorted[0];
+  //       if (!winner) continue;
+
+  //       summaryAoa.push([
+  //         no++,
+  //         winner.kode_mata_kuliah || '-',
+  //         winner.nama_mata_kuliah || '-',
+  //         winner.sks_mata_kuliah,
+  //         winner.smt_diambil || '?',
+  //         winner.nilai_huruf || '-',
+  //         sorted.map(r => r.nilai_huruf || '?').join(' → '),
+  //         winner._source || '-',
+  //       ]);
+  //     }
+
+  //     const ws2 = XLSX.utils.aoa_to_sheet(summaryAoa);
+  //     ws2['!cols'] = [
+  //       { wch: 5 }, { wch: 12 }, { wch: 35 }, { wch: 5 }, { wch: 5 },
+  //       { wch: 8 }, { wch: 25 }, { wch: 10 },
+  //     ];
+  //     XLSX.utils.book_append_sheet(wb, ws2, 'Per MK');
+
+  //     const fname = `transkrip-${m.nim || m.id_mahasiswa}-${new Date().toISOString().slice(0, 10)}.xlsx`;
+  //     XLSX.writeFile(wb, fname);
+  //     logger.log('success', `Export Excel: ${fname}`);
+  //   } catch (e) {
+  //     logger.log('error', `Export Excel gagal: ${e.message}`);
+  //     alert('Export gagal: ' + e.message);
+  //   }
+  // }
+
+  /* ---------------- Export Excel (rapi dengan merge cell) ---------------- */
+function exportExcel() {
+  if (!state.selected || !state.sortedRecords.length) {
+    alert('Pilih mahasiswa & tunggu data selesai dimuat');
+    return;
+  }
+  if (typeof XLSX === 'undefined') {
+    alert('Library XLSX belum dimuat. Pastikan SheetJS dimuat di index.html.');
+    return;
+  }
+
+  try {
+    const m = state.selected.m;
+    const ipk = computeIPK();
+    const wb = XLSX.utils.book_new();
+    const genDate = new Date().toLocaleString('id-ID');
+
+    // Nama PT untuk subtitle
+    let namaPT = '';
     try {
-      const m = state.selected.m;
-      const ipk = computeIPK();
-      const wb = XLSX.utils.book_new();
+      const profilPT = JSON.parse(localStorage.getItem(STORAGE_KEYS.PROFIL_PT) || '{}');
+      namaPT = profilPT.nama_perguruan_tinggi || '';
+    } catch {}
+    const subtitle = namaPT || 'Transkrip Akademik';
 
-      /* ---- Sheet 1: Detail per record ---- */
-      const aoa = [];
-      aoa.push(['NIM', m.nim || '']);
-      aoa.push(['Nama', m.nama_mahasiswa || '']);
-      aoa.push(['Program Studi', m.nama_program_studi || '']);
-      aoa.push(['Periode Masuk', labelPeriode(state.selected.riwayat?.id_periode_masuk)]);
-      aoa.push(['IPK', ipk.ipk.toFixed(2)]);
-      aoa.push(['Total SKS', ipk.totalSKS]);
-      aoa.push(['Total MK', ipk.jumlahMK]);
-      aoa.push(['Digenerate', new Date().toLocaleString('id-ID')]);
-      aoa.push([]);
+    /* =====================================================
+     * SHEET 1 — Detail Transkrip (13 kolom A..M)
+     * ===================================================== */
+    const C = 13;
+    const FILLER = (n) => Array(n).fill('');
+    const aoa = [];
+
+    // r0: TITLE (merge A:M)
+    aoa.push(['TRANSKRIP NILAI MAHASISWA', ...FILLER(C - 1)]);
+    // r1: SUBTITLE (merge A:M)
+    aoa.push([subtitle, ...FILLER(C - 1)]);
+    // r2: spacer
+    aoa.push([]);
+
+    // r3: NIM(0) | value(1-2) | Nama(3) | value(4-6) | Prodi(7) | value(8-12)
+    aoa.push([
+      'NIM', m.nim || '-', '',
+      'Nama', m.nama_mahasiswa || '-', '', '',
+      'Prodi', m.nama_program_studi || '-', '', '', '', '',
+    ]);
+
+    // r4: Periode(0) | value(1-2) | IPK(3) | value(4) | SKS(5) | value(6) | MK(7) | value(8) | Gen(9) | value(10-12)
+    aoa.push([
+      'Periode Masuk', labelPeriode(state.selected.riwayat?.id_periode_masuk), '',
+      'IPK', ipk.ipk.toFixed(2),
+      'Total SKS', ipk.totalSKS,
+      'Total MK', ipk.jumlahMK,
+      'Digenerate', genDate, '', '',
+    ]);
+
+    // r5: spacer
+    aoa.push([]);
+
+    // r6: SECTION HEADER (merge A:M)
+    aoa.push(['DETAIL MATA KULIAH', ...FILLER(C - 1)]);
+
+    // r7: grouped header TOP
+    aoa.push([
+      'No', 'Mata Kuliah', '', 'SKS', 'Nilai', '', '',
+      'SKS*Indeks', 'Sumber', 'Sem', 'Status', '', 'Catatan',
+    ]);
+    // r8: grouped header BOTTOM
+    aoa.push([
+      '', 'Kode MK', 'Nama MK', '',
+      'Angka', 'Huruf', 'Indeks', '',
+      '', '', 'Match', 'Final', '',
+    ]);
+
+    // r9+: data
+    const statusMap = {
+      'winner': '✓ Final',
+      'loser': '⚠ Kalah',
+      'absent': '— Belum ada',
+    };
+
+    state.sortedRecords.forEach((r, i) => {
+      const status = r._matchStatus || 'absent';
+      const finalHuruf = r._finalRecord?.nilai_huruf || '-';
+      let catatan = '';
+      if (r._isDup) catatan = r._isWinner ? `★ Winner (${r._groupSize}×)` : `↓ Attempt kalah`;
+
+      const angkaVal  = parseFloat(r.nilai_angka);
+      const indeksVal = parseFloat(r.nilai_indeks);
+      const sksVal    = parseFloat(r.sks_mata_kuliah) || 0;
+      const angkaText = Number.isFinite(angkaVal)  ? angkaVal.toFixed(2)  : '-';
+      const indeksText= Number.isFinite(indeksVal) ? indeksVal.toFixed(2) : '-';
+      const sksIndText= Number.isFinite(indeksVal) ? (sksVal * indeksVal).toFixed(2) : '-';
 
       aoa.push([
-        'No', 'Kode MK', 'Nama MK', 'SKS', 'Smt', 'Nilai Huruf', 'Nilai Indeks',
-        'Sumber', 'Status', 'Final Huruf', 'Catatan'
+        i + 1,
+        r.kode_mata_kuliah || '-',
+        r.nama_mata_kuliah || '-',
+        r.sks_mata_kuliah,
+        angkaText,
+        r.nilai_huruf || '-',
+        indeksText,
+        sksIndText,
+        r._source || '-',
+        r.smt_diambil || '?',
+        statusMap[status] || status,
+        finalHuruf,
+        catatan,
       ]);
+    });
 
-      const statusMap = {
-        'winner': '✓ Final',
-        'loser': '⚠ Kalah',
-        'absent': '— Belum ada',
-      };
+    // r(total): TOTAL (merge A:M)
+    const totalRow1 = aoa.length;
+    aoa.push([
+      `TOTAL: ${ipk.totalSKS} SKS · ${ipk.jumlahMK} Mata Kuliah · IPK ${ipk.ipk.toFixed(2)}`,
+      ...FILLER(C - 1),
+    ]);
 
-      state.sortedRecords.forEach((r, i) => {
-        const status = r._matchStatus || 'absent';
-        const finalHuruf = r._finalRecord?.nilai_huruf || '-';
-        let catatan = '';
-        if (r._isDup) catatan = r._isWinner ? `★ Winner (${r._groupSize}×)` : `↓ Attempt kalah`;
+    const ws1 = XLSX.utils.aoa_to_sheet(aoa);
+    ws1['!cols'] = [
+      { wch: 5 },   { wch: 12 }, { wch: 40 }, { wch: 5 },
+      { wch: 8 },   { wch: 8 },  { wch: 8 },  { wch: 11 },
+      { wch: 10 },  { wch: 5 },  { wch: 12 }, { wch: 10 }, { wch: 24 },
+    ];
+    ws1['!rows'] = [
+      { hpt: 28 },  // title
+      { hpt: 16 },  // subtitle
+      { hpt: 6 },   // spacer
+      { hpt: 20 },  // identitas 1
+      { hpt: 20 },  // identitas 2
+      { hpt: 6 },   // spacer
+      { hpt: 22 },  // section header
+    ];
+    ws1['!merges'] = [
+      // Title & subtitle
+      { s: { r: 0, c: 0 }, e: { r: 0, c: 12 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: 12 } },
+      // Identitas r3
+      { s: { r: 3, c: 1 }, e: { r: 3, c: 2 } },   // NIM value
+      { s: { r: 3, c: 4 }, e: { r: 3, c: 6 } },   // Nama value
+      { s: { r: 3, c: 8 }, e: { r: 3, c: 12 } },  // Prodi value
+      // Identitas r4
+      { s: { r: 4, c: 1 }, e: { r: 4, c: 2 } },   // Periode value
+      { s: { r: 4, c: 10 }, e: { r: 4, c: 12 } }, // Digenerate value
+      // Section header
+      { s: { r: 6, c: 0 }, e: { r: 6, c: 12 } },
+      // Grouped header
+      { s: { r: 7, c: 0 }, e: { r: 8, c: 0 } },   // No (2 rows)
+      { s: { r: 7, c: 1 }, e: { r: 7, c: 2 } },   // Mata Kuliah (2 cols)
+      { s: { r: 7, c: 3 }, e: { r: 8, c: 3 } },   // SKS
+      { s: { r: 7, c: 4 }, e: { r: 7, c: 6 } },   // Nilai (3 cols)
+      { s: { r: 7, c: 7 }, e: { r: 8, c: 7 } },   // sks*Indeks
+      { s: { r: 7, c: 8 }, e: { r: 8, c: 8 } },   // Sumber
+      { s: { r: 7, c: 9 }, e: { r: 8, c: 9 } },   // Sem
+      { s: { r: 7, c: 10 }, e: { r: 7, c: 11 } }, // Status (2 cols)
+      { s: { r: 7, c: 12 }, e: { r: 8, c: 12 } }, // Catatan
+      // Total row
+      { s: { r: totalRow1, c: 0 }, e: { r: totalRow1, c: 12 } },
+    ];
+    XLSX.utils.book_append_sheet(wb, ws1, 'Detail Transkrip');
 
-        aoa.push([
-          i + 1,
-          r.kode_mata_kuliah || '-',
-          r.nama_mata_kuliah || '-',
-          r.sks_mata_kuliah,
-          r.smt_diambil || '?',
-          r.nilai_huruf || '-',
-          r.nilai_indeks ?? '-',
-          r._source || '-',
-          statusMap[status] || status,
-          finalHuruf,
-          catatan,
-        ]);
-      });
-
-      const ws1 = XLSX.utils.aoa_to_sheet(aoa);
-      ws1['!cols'] = [
-        { wch: 5 }, { wch: 12 }, { wch: 35 }, { wch: 5 }, { wch: 5 },
-        { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 12 }, { wch: 10 }, { wch: 20 },
-      ];
-      XLSX.utils.book_append_sheet(wb, ws1, 'Detail');
-
-      /* ---- Sheet 2: Per MK (winner only) ---- */
-      const summaryAoa = [];
-      summaryAoa.push(['NIM', m.nim || '', 'Nama', m.nama_mahasiswa || '']);
-      summaryAoa.push(['IPK', ipk.ipk.toFixed(2), 'Total SKS', ipk.totalSKS]);
-      summaryAoa.push([]);
-      summaryAoa.push(['No', 'Kode MK', 'Nama MK', 'SKS', 'Smt', 'Nilai', 'Attempts', 'Sumber']);
-
-      const groups = new Map();
-      for (const r of state.rawRecords) {
-        const k = dupKey(r);
-        if (!groups.has(k)) groups.set(k, []);
-        groups.get(k).push(r);
-      }
-
-      let no = 1;
-      for (const [, arr] of groups) {
-        const sorted = [...arr].sort((a, b) => gradeRank(b.nilai_huruf) - gradeRank(a.nilai_huruf));
-        const winner = sorted[0];
-        if (!winner) continue;
-
-        summaryAoa.push([
-          no++,
-          winner.kode_mata_kuliah || '-',
-          winner.nama_mata_kuliah || '-',
-          winner.sks_mata_kuliah,
-          winner.smt_diambil || '?',
-          winner.nilai_huruf || '-',
-          sorted.map(r => r.nilai_huruf || '?').join(' → '),
-          winner._source || '-',
-        ]);
-      }
-
-      const ws2 = XLSX.utils.aoa_to_sheet(summaryAoa);
-      ws2['!cols'] = [
-        { wch: 5 }, { wch: 12 }, { wch: 35 }, { wch: 5 }, { wch: 5 },
-        { wch: 8 }, { wch: 25 }, { wch: 10 },
-      ];
-      XLSX.utils.book_append_sheet(wb, ws2, 'Per MK');
-
-      const fname = `transkrip-${m.nim || m.id_mahasiswa}-${new Date().toISOString().slice(0, 10)}.xlsx`;
-      XLSX.writeFile(wb, fname);
-      logger.log('success', `Export Excel: ${fname}`);
-    } catch (e) {
-      logger.log('error', `Export Excel gagal: ${e.message}`);
-      alert('Export gagal: ' + e.message);
+    /* =====================================================
+     * SHEET 2 — Ringkasan per MK (8 kolom A..H)
+     * ===================================================== */
+    const groups = new Map();
+    for (const r of state.rawRecords) {
+      const k = dupKey(r);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
     }
+    const winners = [];
+    for (const [, arr] of groups) {
+      const sorted = [...arr].sort((a, b) => gradeRank(b.nilai_huruf) - gradeRank(a.nilai_huruf));
+      if (sorted[0]) winners.push({ winner: sorted[0], attempts: sorted });
+    }
+    winners.sort((a, b) =>
+      String(a.winner.kode_mata_kuliah).localeCompare(String(b.winner.kode_mata_kuliah))
+    );
+
+    const C2 = 8;
+    const aoa2 = [];
+
+    // r0 title
+    aoa2.push(['RINGKASAN PER MATA KULIAH (NILAI TERBAIK)', ...FILLER(C2 - 1)]);
+    // r1 subtitle
+    aoa2.push([subtitle, ...FILLER(C2 - 1)]);
+    // r2 spacer
+    aoa2.push([]);
+    // r3: NIM(0) | value(1-2) | Nama(3) | value(4-7)
+    aoa2.push(['NIM', m.nim || '-', '', 'Nama', m.nama_mahasiswa || '-', '', '', '']);
+    // r4: IPK | value | SKS | value | MK | value | Gen | value
+    aoa2.push([
+      'IPK', ipk.ipk.toFixed(2),
+      'Total SKS', ipk.totalSKS,
+      'Total MK', ipk.jumlahMK,
+      'Digenerate', genDate,
+    ]);
+    // r5 spacer
+    aoa2.push([]);
+    // r6 header (single row)
+    aoa2.push(['No', 'Kode MK', 'Nama MK', 'SKS', 'Smt', 'Nilai', 'Attempts', 'Sumber']);
+    // r7+ data
+    winners.forEach((w, i) => {
+      const win = w.winner;
+      aoa2.push([
+        i + 1,
+        win.kode_mata_kuliah || '-',
+        win.nama_mata_kuliah || '-',
+        win.sks_mata_kuliah,
+        win.smt_diambil || '?',
+        win.nilai_huruf || '-',
+        w.attempts.map(x => x.nilai_huruf || '?').join(' → '),
+        win._source || '-',
+      ]);
+    });
+    // Total row
+    const totalRow2 = aoa2.length;
+    aoa2.push([
+      `TOTAL: ${winners.length} Mata Kuliah · ${ipk.totalSKS} SKS · IPK ${ipk.ipk.toFixed(2)}`,
+      ...FILLER(C2 - 1),
+    ]);
+
+    const ws2 = XLSX.utils.aoa_to_sheet(aoa2);
+    ws2['!cols'] = [
+      { wch: 5 }, { wch: 12 }, { wch: 40 }, { wch: 5 },
+      { wch: 5 }, { wch: 8 },  { wch: 28 }, { wch: 10 },
+    ];
+    ws2['!rows'] = [
+      { hpt: 28 }, { hpt: 16 }, { hpt: 6 }, { hpt: 20 }, { hpt: 20 }, { hpt: 6 }, { hpt: 22 },
+    ];
+    ws2['!merges'] = [
+      // Title & subtitle
+      { s: { r: 0, c: 0 }, e: { r: 0, c: 7 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: 7 } },
+      // Identitas r3
+      { s: { r: 3, c: 1 }, e: { r: 3, c: 2 } },   // NIM value
+      { s: { r: 3, c: 4 }, e: { r: 3, c: 7 } },   // Nama value
+      // Total
+      { s: { r: totalRow2, c: 0 }, e: { r: totalRow2, c: 7 } },
+    ];
+    XLSX.utils.book_append_sheet(wb, ws2, 'Ringkasan per MK');
+
+    /* Save */
+    const fname = `transkrip-${m.nim || m.id_mahasiswa}-${new Date().toISOString().slice(0, 10)}.xlsx`;
+    XLSX.writeFile(wb, fname);
+    logger.log('success', `Export Excel: ${fname}`);
+  } catch (e) {
+    logger.log('error', `Export Excel gagal: ${e.message}`);
+    console.error('[Export Excel] Error:', e);
+    alert('Export gagal: ' + e.message);
   }
+}
 
   /* ---------------- Bindings ---------------- */
   el.btnCari.addEventListener('click', handleSearch);
