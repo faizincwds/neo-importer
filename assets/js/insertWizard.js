@@ -71,6 +71,9 @@ const METHOD_GROUPS = {
     { value: 'InsertBimbingMahasiswa', label: '[Add] Pembimbing Mahasiswa' },
     { value: 'InsertUjiMahasiswa', label: '[Add] Penguji Mahasiswa' },
   ],
+  'Akademik Mahasiswa (Lulus/DO)': [
+    { value: 'InsertMahasiswaLulusDO', label: '[Add] Mahasiswa Lulus / DO' },
+  ],
   // 'Prestasi Mahasiswa': [
   //   { value: 'InsertPrestasiMahasiswa', label: '[Add] Prestasi Mahasiswa' },
   //   { value: 'UpdatePrestasiMahasiswa', label: '[Update] Prestasi Mahasiswa' },
@@ -92,9 +95,239 @@ const TEMPLATE_FILES = {
   UpdateNilaiLengkap              : '5_insert_input_nilai_perkuliahan_kelas.xlsx',
   InsertMahasiswaLengkap          : '6_insert_mahasiswa_baru_bio_dan_riwayat.xlsx',
   InsertAktivitasMahasiswaLengkap : '8_insert_aktivitas_skripsi_mahasiswa.xlsx',
+  InsertMahasiswaLulusDO          : '9_insert_mahasiswa_lulus_do.xlsx',
+  
 };
 
 const METHOD_CONFIG = {
+
+  InsertMahasiswaLulusDO: {
+    targetFields: [
+      'nim', 'nama_mahasiswa',
+      'id_jenis_keluar', 'jenis_keluar_nama',
+      'tanggal_keluar',
+      'id_periode_keluar',
+      'keterangan',
+      'nomor_sk_yudisium', 'tanggal_sk_yudisium',
+      'ipk',
+      'nomor_ijazah',
+      'jalur_skripsi',
+      'judul_skripsi',
+      'bulan_awal_bimbingan', 'bulan_akhir_bimbingan',
+      'kode_prodi', 'nama_prodi',
+    ],
+    requiredFields: [
+      'id_jenis_keluar', 'tanggal_keluar', 'id_periode_keluar',
+      'nomor_sk_yudisium', 'tanggal_sk_yudisium', 'ipk',
+      'nomor_ijazah', 'judul_skripsi',
+    ],
+
+    transformFn: function(row) {
+      const idRegMhs = row.__id_registrasi_mahasiswa || '';
+      const idJenis  = String(parseInt(row.id_jenis_keluar, 10) ?? '');
+
+      const toDate = (val) => {
+        if (!val) return null;
+        const s = String(val).trim();
+        if (!s) return null;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+        const m1 = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+        if (m1) {
+          const d  = m1[1].padStart(2, '0');
+          const mo = m1[2].padStart(2, '0');
+          return `${m1[3]}-${mo}-${d}`;
+        }
+        return s;
+      };
+
+      const record = {
+        id_registrasi_mahasiswa: idRegMhs,
+        id_jenis_keluar:         idJenis,
+        tanggal_keluar:          toDate(row.tanggal_keluar),
+        id_periode_keluar:       String(row.id_periode_keluar || '').trim(),
+        keterangan:              sanitizeText(row.keterangan || ''),
+        nomor_sk_yudisium:       String(row.nomor_sk_yudisium || '').trim(),
+        tanggal_sk_yudisium:     toDate(row.tanggal_sk_yudisium),
+        ipk:                     parseFloat(row.ipk) || 0,
+        nomor_ijazah:            String(row.nomor_ijazah || '').trim(),
+        jalur_skripsi:           parseInt(row.jalur_skripsi, 10) || 1,
+        judul_skripsi:           sanitizeText(row.judul_skripsi || ''),
+      };
+
+      const awal  = toDate(row.bulan_awal_bimbingan);
+      const akhir = toDate(row.bulan_akhir_bimbingan);
+      if (awal)  record.bulan_awal_bimbingan  = awal;
+      if (akhir) record.bulan_akhir_bimbingan = akhir;
+
+      return {
+        ...record,
+        _display: {
+          nim:           row.nim,
+          nama:          row.nama_mahasiswa || row.nim,
+          jenis_keluar:  row.jenis_keluar_nama || idJenis,
+          prodi:         row.nama_prodi || row.kode_prodi || '',
+        },
+      };
+    },
+
+    performLookup: async function(row, lookupEngine) {
+      row.__errors = {};
+
+      // === 1) MAHASISWA: NIM ↔ Nama saling melengkapi ===
+      let mhs = null;
+      const nimInput  = String(row.nim || '').trim();
+      const namaInput = String(row.nama_mahasiswa || '').trim();
+
+      if (nimInput) {
+        mhs = await lookupEngine.lookupRegistrasiMahasiswa(nimInput);
+      }
+
+      // Reverse: kalau NIM kosong atau tidak ketemu, cari via nama
+      if (!mhs && namaInput) {
+        const byNama = await lookupEngine.lookupMahasiswaByNama(namaInput);
+        if (byNama && byNama.nim) {
+          mhs = await lookupEngine.lookupRegistrasiMahasiswa(byNama.nim);
+          if (mhs) {
+            // isi balik NIM & nama
+            row.nim = byNama.nim;
+            row.nama_mahasiswa = byNama.nama_mahasiswa || namaInput;
+          }
+        }
+      }
+
+      if (mhs && mhs.id_registrasi_mahasiswa) {
+        row.__id_registrasi_mahasiswa = mhs.id_registrasi_mahasiswa;
+        if (!row.nim)                 row.nim = mhs.nim || '';
+        if (!row.nama_mahasiswa)      row.nama_mahasiswa = mhs.nama_mahasiswa || '';
+        // kalau nama ada tapi dari baris, coba sinkronkan tampilan
+        if (!namaInput && mhs.nama_mahasiswa) row.nama_mahasiswa = mhs.nama_mahasiswa;
+      } else {
+        row.__errors.nim =
+          'Mahasiswa tidak ditemukan (NIM & Nama tidak cocok / belum punya riwayat pendidikan)';
+      }
+
+      // === 2) PRODI: kode ↔ nama saling melengkapi ===
+      const kodeInput = String(row.kode_prodi || '').trim();
+      const namaInput2 = String(row.nama_prodi || '').trim();
+      let prodiObj = null;
+
+      if (kodeInput) {
+        prodiObj = await lookupEngine.lookupProdi(kodeInput);
+      }
+      if (!prodiObj && namaInput2) {
+        prodiObj = await lookupEngine.lookupProdiByName(namaInput2);
+      }
+      if (prodiObj) {
+        if (!row.kode_prodi) row.kode_prodi = prodiObj.kode_prodi || '';
+        if (!row.nama_prodi) row.nama_prodi = prodiObj.nama_prodi || '';
+      }
+      // Prodi opsional (tidak masuk payload server) — tidak error kalau kosong
+
+      // === 3) JENIS KELUAR: nama → id_jenis_keluar ===
+      const STATIC_JENIS_KELUAR = {
+        0: 'Selesai Pendidikan Non Gelar',
+        1: 'Lulus',
+        2: 'Mutasi',
+        3: 'Dikeluarkan (DO)',
+        4: 'Mengundurkan Diri',
+        5: 'Putus Studi',
+        6: 'Meninggal Dunia',
+      };
+
+      const jkNamaInput = String(row.jenis_keluar_nama || '').trim();
+      const jkIdInput   = parseInt(row.id_jenis_keluar, 10);
+
+      // 3a) Kalau id sudah valid → isi label
+      if (!isNaN(jkIdInput) && jkIdInput >= 0 && jkIdInput <= 6) {
+        if (!row.jenis_keluar_nama) {
+          row.jenis_keluar_nama = STATIC_JENIS_KELUAR[jkIdInput];
+        }
+      }
+      // 3b) Kalau id kosong tapi ada nama → lookup
+      else if (jkNamaInput) {
+        let matchedId = null;
+
+        // Coba via GetJenisKeluar
+        try {
+          const jenisList = await lookupEngine.api.getJenisKeluar();
+          const arr = Array.isArray(jenisList) ? jenisList : (jenisList?.data || []);
+          const found = arr.find(j => {
+            const namaJ = String(j.nama_jenis_keluar || j.nama || '').trim().toLowerCase();
+            return namaJ === jkNamaInput.toLowerCase();
+          });
+          if (found) {
+            matchedId = String(found.id_jenis_keluar ?? found.id ?? '');
+          }
+        } catch (e) {
+          if (DEBUG_API) console.warn('[Lulus/DO] GetJenisKeluar gagal, pakai fallback static', e.message);
+        }
+
+        // Fallback static map
+        if (!matchedId) {
+          const entry = Object.entries(STATIC_JENIS_KELUAR)
+            .find(([, nama]) => nama.toLowerCase() === jkNamaInput.toLowerCase());
+          if (entry) matchedId = entry[0];
+        }
+
+        if (matchedId !== null && matchedId !== '') {
+          row.id_jenis_keluar = String(matchedId);
+        } else {
+          row.__errors.jenis_keluar_nama =
+            `Jenis keluar "${jkNamaInput}" tidak dikenali. ` +
+            `Gunakan salah satu: Lulus, Mutasi, DO, Mengundurkan Diri, Putus Studi, Meninggal Dunia, Selesai Non Gelar`;
+        }
+      } else {
+        row.__errors.id_jenis_keluar = 'Jenis keluar harus diisi (nama atau ID)';
+      }
+
+      // === 4) PERIODE KELUAR: validasi 5 digit numerik ===
+      if (row.id_periode_keluar) {
+        const sem = await lookupEngine.lookupSemester(String(row.id_periode_keluar).trim());
+        if (sem && sem.id_semester) {
+          row.id_periode_keluar = sem.id_semester;
+        }
+        const v = String(row.id_periode_keluar || '').trim();
+        if (!/^\d{5}$/.test(v)) {
+          row.__errors.id_periode_keluar =
+            'Periode keluar harus 5 digit angka (mis. 20241, 20252)';
+        }
+      } else {
+        row.__errors.id_periode_keluar = 'Periode keluar harus diisi (mis. 20241)';
+      }
+
+      // === 5) IPK 0.00 – 4.00 ===
+      const ipk = parseFloat(row.ipk);
+      if (isNaN(ipk) || ipk < 0 || ipk > 4) {
+        row.__errors.ipk = 'IPK harus di antara 0.00 – 4.00';
+      }
+
+      // === 6) Format tanggal ===
+      const dateFields = [
+        'tanggal_keluar', 'tanggal_sk_yudisium',
+        'bulan_awal_bimbingan', 'bulan_akhir_bimbingan',
+      ];
+      for (const f of dateFields) {
+        const v = row[f];
+        if (v !== undefined && v !== null && String(v).trim() !== '') {
+          const s = String(v).trim();
+          const okISO = /^\d{4}-\d{2}-\d{2}$/.test(s);
+          const okDMY = /^\d{1,2}[-/]\d{1,2}[-/]\d{4}$/.test(s);
+          if (!okISO && !okDMY) {
+            row.__errors[f] = 'Format tanggal harus YYYY-MM-DD atau DD/MM/YYYY';
+          }
+        }
+      }
+
+      // === 7) Jalur skripsi ===
+      const jalur = parseInt(row.jalur_skripsi, 10);
+      if (!isNaN(jalur) && jalur !== 1 && jalur !== 2) {
+        row.__errors.jalur_skripsi = 'Jalur skripsi harus 1 atau 2';
+      }
+
+      const errs = Object.values(row.__errors).filter(m => m);
+      row.status = errs.length > 0 ? errs.join('; ') : 'OK';
+    },
+  },
 
   InsertMahasiswaLengkap: {
     targetFields: [

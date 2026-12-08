@@ -84,7 +84,7 @@ export class NeoFeederAPI {
   }
 
   async call(method, params = {}, options = {}) {
-    const baseUrl = localStorage.getItem(STORAGE_KEYS.API_URL) || 'http://localhost:3003';
+    const baseUrl = localStorage.getItem(STORAGE_KEYS.API_URL) || 'http://localhost:8100';
     const apiType = localStorage.getItem(STORAGE_KEYS.API_TYPE) || 'live2.php';
     const url = `${baseUrl}/ws/${apiType}`;   // <-- gunakan URL lengkap
 
@@ -2067,6 +2067,58 @@ async insertTranskripMahasiswa(record) {
 
     this._invalidateTranskripAll();
     return res;
+  }
+
+  // ============ MAHASISWA LULUS / DO ============
+
+  async getJenisKeluar() {
+    return this._cachedFetch(
+      'jenis_keluar',
+      async () => this.extractData(await this.call('GetJenisKeluar')),
+      CACHE_TTL.agama   // data referensi statis, pakai TTL 24 jam
+    );
+  }
+
+  async insertMahasiswaLulusDO(record) {
+    const { _display, ...cleanRecord } = record || {};
+    const result = await this.callSafe('InsertMahasiswaLulusDO', { record: cleanRecord });
+    this.invalidateCache('lulusdo');
+    this._invalidateTranskripAll?.();
+    return result;
+  }
+
+  async updateMahasiswaLulusDO(payload) {
+    // payload: { key: { id_mahasiswalulusdo }, record: { ... } }
+    const result = await this.callSafe('UpdateMahasiswaLulusDO', {
+      key:    payload.key    || {},
+      record: payload.record || {},
+    });
+    this.invalidateCache('lulusdo');
+    return result;
+  }
+
+  async deleteMahasiswaLulusDO(payload) {
+    // payload: { key: { id_registrasi_mahasiswa } }
+    const result = await this.callSafe('DeleteMahasiswaLulusDO', {
+      key: payload.key || {},
+    });
+    this.invalidateCache('lulusdo');
+    return result;
+  }
+
+  /** GetDetailMahasiswaLulusDO terfilter (by id_registrasi_mahasiswa) */
+  async getDetailMahasiswaLulusDOById(idRegistrasi, force = false) {
+    if (!idRegistrasi) return null;
+    const key = `detail_lulusdo_${idRegistrasi}`;
+    if (force) this.invalidateCache(key);
+    return this._cachedFetch(key, async () => {
+      const res = await this.call('GetDetailMahasiswaLulusDO', {
+        filter: `id_registrasi_mahasiswa='${this._escSql(idRegistrasi)}'`,
+        limit: 1,
+      });
+      const arr = this.extractData(res) || [];
+      return Array.isArray(arr) ? (arr[0] || null) : (arr || null);
+    }, 5 * 60 * 1000);
   }
 
 

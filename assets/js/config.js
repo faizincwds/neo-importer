@@ -1,5 +1,5 @@
 export const DEBUG_API = true; // true untuk menampilkan log API di console
-export const API_BASE = localStorage.getItem('nf_api_url') || 'http://localhost:3003';
+export const API_BASE = localStorage.getItem('nf_api_url') || 'http://localhost:8100';
 export const API_TYPE = localStorage.getItem('nf_api_type') || 'live2.php';
 
 export const IMPORT_DEFAULTS = {
@@ -196,6 +196,19 @@ export const FIELD_SYNONYMS = {
   penguji_ke: ['penguji ke', 'penguji_ke', 'dosen penguji'],
   id_kategori_kegiatan: ['id kategori kegiatan', 'kode kategori'],
   kategori_kegiatan_nama: ['kategori kegiatan', 'nama kategori', 'kategori'],
+
+    // ========== MAHASISWA LULUS / DO ==========
+  jenis_keluar_nama: ['jenis keluar', 'status keluar', 'status kelulusan', 'keterangan keluar', 'status'],
+  tanggal_keluar: ['tanggal keluar', 'tgl keluar'],
+  id_periode_keluar: ['id periode keluar', 'periode keluar', 'semester keluar'],
+  nomor_sk_yudisium: ['nomor sk yudisium', 'no sk yudisium', 'sk yudisium', 'nomor sk', 'no sk'],
+  tanggal_sk_yudisium: ['tanggal sk yudisium', 'tgl sk yudisium'],
+  nomor_ijazah: ['nomor ijazah', 'no ijazah', 'nomor ijasah', 'no ijasah'],
+  jalur_skripsi: ['jalur skripsi', 'jalur ta'],
+  judul_skripsi: ['judul skripsi', 'judul tugas akhir', 'judul ta', 'judul skripsi/ta'],
+  bulan_awal_bimbingan: ['bulan awal bimbingan', 'awal bimbingan', 'mulai bimbingan'],
+  bulan_akhir_bimbingan: ['bulan akhir bimbingan', 'akhir bimbingan', 'selesai bimbingan'],
+  ipk: ['ipk', 'indeks prestasi kumulatif', 'ipk akhir'],
 };
 
 export const DICTIONARY_CACHE_KEY = 'custom_dictionary';
